@@ -1,0 +1,5 @@
+.env
+__pycache__/
+*.pyc
+webapp/images/
+.claude/settings.local.json

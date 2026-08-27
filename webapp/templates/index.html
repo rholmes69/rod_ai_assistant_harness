@@ -1,0 +1,982 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ROD.AI</title>
+<script>
+  // Applied synchronously, before the CSS below paints, to avoid a flash of
+  // the wrong theme on load. Mirrors the resolveAndApplyTheme() logic in the
+  // main script at the bottom of the page -- keep the two in sync.
+  (function () {
+    try {
+      var pref = localStorage.getItem('memoryConsoleTheme') || 'system';
+      var effective = pref === 'system'
+        ? (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+        : pref;
+      if (effective === 'light') document.documentElement.setAttribute('data-theme', 'light');
+    } catch (e) { /* localStorage unavailable -- default dark stays */ }
+  })();
+</script>
+<style>
+  :root {
+    /* Dark palette (default) */
+    --bg: #0b0f19;
+    --bg-glow: radial-gradient(circle at 50% 30%, #17213a 0%, #0b0f19 60%);
+    --sidebar-bg: #0e1320;
+    --panel: #141a29;
+    --border: #232b3d;
+    --text: #e7eaf0;
+    --text-dim: #8b93a7;
+    --accent: #6ea8ff;
+    --bubble-user: #1c2740;
+    --bubble-assistant: #141a29;
+    --code-bg: #0d1220;
+  }
+  :root[data-theme="light"] {
+    --bg: #f5f6fa;
+    --bg-glow: radial-gradient(circle at 50% 30%, #eef1f8 0%, #f5f6fa 60%);
+    --sidebar-bg: #ffffff;
+    --panel: #eef0f5;
+    --border: #d8dde6;
+    --text: #1a1f2b;
+    --text-dim: #667085;
+    --accent: #2f6fed;
+    --bubble-user: #dde6fb;
+    --bubble-assistant: #ffffff;
+    --code-bg: #eef0f5;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    height: 100%; margin: 0; padding: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  #bgCanvas {
+    position: fixed; inset: 0; z-index: 0;
+    display: none; pointer-events: none;
+  }
+  #bgCanvas.active { display: block; }
+  .layout { display: flex; height: 100vh; overflow: hidden; position: relative; z-index: 1; }
+  /* When a background animation is active, let it show through the main
+     content area (the canvas sits behind .layout at z-index:0). The
+     sidebar keeps its own opaque background so Recents/Settings stay
+     legible regardless of animation. */
+  .main.bg-animated { background: rgba(11, 15, 25, 0.55); }
+  :root[data-theme="light"] .main.bg-animated { background: rgba(245, 246, 250, 0.6); }
+
+  /* Sidebar */
+  .sidebar {
+    width: 280px; flex-shrink: 0;
+    background: var(--sidebar-bg);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    padding: 16px 12px;
+  }
+  .brand {
+    display: flex; align-items: center; gap: 10px;
+    padding: 8px 8px 20px 8px;
+  }
+  .brand .dot {
+    width: 22px; height: 22px; border-radius: 50%;
+    background: linear-gradient(135deg, #6ea8ff, #9b6eff);
+    flex-shrink: 0;
+  }
+  .brand-text { display: flex; flex-direction: column; line-height: 1.25; }
+  .brand-name { font-size: 18px; font-weight: 600; }
+  .brand-subtitle { font-size: 12px; color: var(--text-dim); font-weight: 400; }
+  .new-chat {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 20px; padding: 10px 16px;
+    color: var(--text); cursor: pointer; font-size: 14px;
+    margin-bottom: 14px;
+  }
+  .new-chat:hover { background: #1a2135; }
+  .nav-item {
+    display: flex; align-items: center; gap: 12px;
+    padding: 9px 12px; border-radius: 10px;
+    color: var(--text-dim); font-size: 14px; cursor: pointer;
+  }
+  .nav-item:hover { background: var(--panel); color: var(--text); }
+  .section-label {
+    color: var(--text-dim); font-size: 12px; text-transform: uppercase;
+    letter-spacing: .04em; padding: 18px 12px 6px 12px;
+  }
+  .recents-search {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 6px 10px; font-size: 12.5px; margin: 4px 12px 6px 12px;
+    outline: none;
+  }
+  .recents-search::placeholder { color: var(--text-dim); }
+  .recents { overflow-y: auto; flex: 1; }
+  .recent-item {
+    padding: 8px 12px; border-radius: 8px;
+    color: var(--text-dim); font-size: 13.5px; cursor: pointer;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .recent-item:hover { background: var(--panel); color: var(--text); }
+
+  /* Main */
+  .main {
+    flex: 1; display: flex; flex-direction: column; position: relative;
+    background: var(--bg-glow);
+  }
+  .topbar {
+    display: flex; justify-content: flex-end; align-items: center;
+    padding: 14px 24px; gap: 10px;
+  }
+  .model-select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 16px; padding: 6px 14px; font-size: 13px;
+  }
+
+  .center-stage {
+    flex: 1; display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    padding: 0 24px;
+  }
+  .greeting {
+    font-size: 34px; font-weight: 500; color: var(--text);
+    margin-bottom: 28px; text-align: center;
+  }
+
+  .conversation {
+    flex: 1; width: 100%; max-width: 760px; margin: 0 auto;
+    overflow-y: auto; padding: 20px 24px; display: none;
+    flex-direction: column; gap: 16px;
+  }
+  .conversation.active { display: flex; }
+  .bubble {
+    padding: 12px 16px; border-radius: 14px; max-width: 80%;
+    line-height: 1.5; font-size: 14.5px; white-space: pre-wrap;
+  }
+  .bubble.user {
+    align-self: flex-end; background: var(--bubble-user);
+  }
+  .bubble.assistant {
+    align-self: flex-start; background: var(--bubble-assistant);
+    border: 1px solid var(--border);
+  }
+  .bubble { animation: bubble-in .18s ease-out; position: relative; }
+  @keyframes bubble-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  .bubble.pending { color: var(--text-dim); }
+  .thinking-dots::after {
+    content: '·'; display: inline-block; width: 1.2em;
+    animation: thinking-dots 1.2s steps(4, end) infinite;
+  }
+  @keyframes thinking-dots {
+    0%   { content: '·'; }
+    25%  { content: '··'; }
+    50%  { content: '···'; }
+    75%  { content: ''; }
+    100% { content: '·'; }
+  }
+  .bubble h2, .bubble h3, .bubble h4 { margin: 10px 0 6px 0; line-height: 1.3; }
+  .bubble ul, .bubble ol { margin: 6px 0; padding-left: 22px; }
+  .bubble a { color: var(--accent); }
+  .bubble code.inline-code {
+    background: var(--code-bg); border: 1px solid var(--border);
+    border-radius: 4px; padding: 1px 5px; font-family: Consolas, monospace; font-size: 13px;
+  }
+  .bubble pre.code-block {
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 10px 12px; overflow-x: auto; margin: 8px 0;
+  }
+  .bubble pre.code-block code {
+    font-family: Consolas, monospace; font-size: 13px; white-space: pre;
+  }
+  .bubble-stats {
+    margin-top: 8px; padding-top: 6px; border-top: 1px solid var(--border);
+    font-size: 11.5px; color: var(--text-dim); display: flex; gap: 12px; align-items: center;
+  }
+  .bubble-actions { display: flex; gap: 6px; }
+  .bubble-actions button {
+    background: transparent; border: none; color: var(--text-dim); cursor: pointer;
+    font-size: 12px; padding: 2px 4px; border-radius: 4px;
+  }
+  .bubble-actions button:hover { background: #1a2135; color: var(--text); }
+
+  .composer.busy {
+    animation: composer-glow 1.6s ease-in-out infinite;
+  }
+  @keyframes composer-glow {
+    0%, 100% { box-shadow: 0 0 0 1px var(--border); }
+    50%      { box-shadow: 0 0 0 1px var(--accent), 0 0 16px -2px var(--accent); }
+  }
+
+  .composer-wrap {
+    width: 100%; max-width: 760px; margin: 0 auto;
+    padding: 16px 24px 28px 24px;
+  }
+  .composer {
+    display: flex; align-items: center; gap: 10px;
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 28px; padding: 8px 10px 8px 20px;
+  }
+  .composer input {
+    flex: 1; background: transparent; border: none; outline: none;
+    color: var(--text); font-size: 15px; padding: 8px 0;
+  }
+  .composer input::placeholder { color: var(--text-dim); }
+  .icon-btn {
+    width: 34px; height: 34px; border-radius: 50%;
+    display: flex; align-items: center; justify-content: center;
+    background: transparent; color: var(--text-dim); border: none; cursor: pointer;
+  }
+  .icon-btn:hover { background: #1a2135; color: var(--text); }
+  .icon-btn.listening { background: rgba(255,77,79,0.18); color: #ff6b6b; animation: mic-pulse 1s ease-in-out infinite; }
+  @keyframes mic-pulse {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255,77,79,0.45); }
+    50%      { box-shadow: 0 0 0 6px rgba(255,77,79,0); }
+  }
+  .send-btn { background: var(--accent); color: #06101f; }
+  .send-btn:hover { filter: brightness(1.1); }
+  .stop-btn { background: #ff4d4f; color: white; }
+  .stop-btn:hover { filter: brightness(1.1); }
+
+  .hint { text-align: center; color: var(--text-dim); font-size: 12px; padding-bottom: 8px; }
+
+  .bubble img.bubble-image {
+    max-width: 100%; max-height: 260px; border-radius: 10px; display: block; margin-bottom: 8px;
+  }
+  .attach-preview {
+    display: flex; align-items: center; gap: 8px;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 6px 10px; margin-bottom: 8px; font-size: 13px; color: var(--text-dim);
+  }
+  .attach-preview img { width: 32px; height: 32px; object-fit: cover; border-radius: 6px; }
+  .attach-preview button {
+    margin-left: auto; background: transparent; border: none; color: var(--text-dim);
+    cursor: pointer; font-size: 14px;
+  }
+  .attach-preview button:hover { color: var(--text); }
+  .attach-note { color: var(--accent); }
+
+  /* Memory files modal */
+  .modal-backdrop {
+    display: none; position: fixed; inset: 0; background: rgba(0,0,0,.5);
+    align-items: center; justify-content: center; z-index: 10;
+  }
+  .modal-backdrop.active { display: flex; }
+  .modal {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    width: 480px; max-height: 70vh; overflow-y: auto; padding: 20px;
+  }
+
+  /* Custom scrollbar: transparent track/thumb, only the arrow buttons visible,
+     which glow blue on hover. Chromium/Edge only (::-webkit-scrollbar-*) --
+     Firefox has no equivalent API, so scrollbar-width:none hides it there
+     entirely rather than showing a half-styled default. Gated behind
+     @supports: modern Chromium now ALSO implements scrollbar-width, and it
+     takes priority over ::-webkit-scrollbar-*, so applying it unconditionally
+     would suppress the whole scrollbar there instead of just styling it. */
+  @supports not selector(::-webkit-scrollbar) {
+    .custom-scroll { scrollbar-width: none; }
+  }
+  .custom-scroll::-webkit-scrollbar { width: 14px; }
+  .custom-scroll::-webkit-scrollbar-track,
+  .custom-scroll::-webkit-scrollbar-thumb {
+    background: transparent;
+    box-shadow: none;
+  }
+  .custom-scroll::-webkit-scrollbar-button {
+    display: block;
+    height: 14px;
+    background-color: transparent;
+    background-repeat: no-repeat;
+    background-position: center;
+    border-radius: 4px;
+    transition: background-color .15s ease, box-shadow .15s ease;
+  }
+  .custom-scroll::-webkit-scrollbar-button:vertical:start:decrement {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 4l5 6H3z' fill='%238b93a7'/%3E%3C/svg%3E");
+  }
+  .custom-scroll::-webkit-scrollbar-button:vertical:end:increment {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 12L3 6h10z' fill='%238b93a7'/%3E%3C/svg%3E");
+  }
+  .custom-scroll::-webkit-scrollbar-button:hover {
+    background-color: rgba(110,168,255,0.15);
+    box-shadow: 0 0 8px 2px var(--accent);
+  }
+  .custom-scroll::-webkit-scrollbar-button:vertical:start:decrement:hover {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 4l5 6H3z' fill='%236ea8ff'/%3E%3C/svg%3E");
+  }
+  .custom-scroll::-webkit-scrollbar-button:vertical:end:increment:hover {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 12L3 6h10z' fill='%236ea8ff'/%3E%3C/svg%3E");
+  }
+  .modal h3 { margin-top: 0; }
+  .file-row { padding: 8px 0; border-bottom: 1px solid var(--border); }
+  .file-row code { color: var(--accent); }
+  .file-row .title { color: var(--text-dim); font-size: 13px; margin-top: 2px; }
+  .modal-close { text-align: right; }
+  .modal-close button {
+    background: var(--panel); border: 1px solid var(--border); color: var(--text);
+    border-radius: 8px; padding: 6px 14px; cursor: pointer;
+  }
+
+  .settings-section { margin-bottom: 20px; }
+  .settings-label {
+    font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
+    color: var(--text-dim); margin-bottom: 8px;
+  }
+  .settings-options { display: flex; gap: 16px; flex-wrap: wrap; }
+  .settings-options label {
+    display: flex; align-items: center; gap: 6px;
+    font-size: 14px; color: var(--text); cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<canvas id="bgCanvas"></canvas>
+<div class="layout">
+  <div class="sidebar">
+    <div class="brand">
+      <span class="dot"></span>
+      <div class="brand-text">
+        <span class="brand-name">ROD.AI</span>
+        <span class="brand-subtitle">AI Department Assistant</span>
+      </div>
+    </div>
+    <div class="new-chat" id="newChatBtn">＋ New chat</div>
+    <div class="nav-item" id="memoryFilesBtn">🗂 Memory files</div>
+    <div class="nav-item" id="refreshBtn">↻ Refresh recents</div>
+    <div class="section-label">Recents</div>
+    <input id="recentsSearch" class="recents-search" type="text" placeholder="Filter recents…">
+    <div class="recents custom-scroll" id="recents"></div>
+    <div class="nav-item settings-btn" id="settingsBtn">⚙️ Settings</div>
+  </div>
+
+  <div class="main">
+    <div class="topbar">
+      <select class="model-select" id="modelSelect">
+        <option value="">{{ model }}</option>
+      </select>
+    </div>
+
+    <div class="center-stage" id="centerStage">
+      <div class="greeting" id="greeting">Let's jump in, Roderick</div>
+    </div>
+
+    <div class="conversation custom-scroll" id="conversation"></div>
+
+    <div class="composer-wrap">
+      <div id="attachPreview" class="attach-preview" style="display:none;">
+        <img id="attachPreviewImg" alt="attached image">
+        <span id="attachPreviewLabel"></span>
+        <button id="attachRemoveBtn" title="Remove attachment">✕</button>
+      </div>
+      <div class="composer">
+        <input id="fileInput" type="file" accept="image/png,image/jpeg,image/gif,image/webp" style="display:none;">
+        <button class="icon-btn" id="attachBtn" title="Attach image">＋</button>
+        <input id="promptInput" type="text" placeholder="Ask {{ model }}" autocomplete="off">
+        <button class="icon-btn" id="micBtn" title="Voice input">🎤</button>
+        <button class="icon-btn send-btn" id="sendBtn" title="Send">➤</button>
+        <button class="icon-btn stop-btn" id="stopBtn" title="Stop generating" style="display:none;">⏹</button>
+      </div>
+      <div class="hint">Grounded in ./memory/*.md and agentmemory_db — running locally against {{ model }}.</div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modalBackdrop">
+  <div class="modal custom-scroll">
+    <h3>Memory files</h3>
+    <div id="fileList">Loading…</div>
+    <div class="modal-close"><button id="closeModal">Close</button></div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="settingsBackdrop">
+  <div class="modal custom-scroll">
+    <h3>Settings</h3>
+
+    <div class="settings-section">
+      <div class="settings-label">Theme</div>
+      <div class="settings-options" id="themeOptions">
+        <label><input type="radio" name="theme" value="light"> Light</label>
+        <label><input type="radio" name="theme" value="system"> System</label>
+        <label><input type="radio" name="theme" value="dark"> Dark</label>
+      </div>
+    </div>
+
+    <div class="settings-section">
+      <div class="settings-label">Background animation</div>
+      <div class="settings-options" id="bgOptions">
+        <label><input type="radio" name="bganim" value="none"> None</label>
+        <label><input type="radio" name="bganim" value="matrix"> Matrix</label>
+        <label><input type="radio" name="bganim" value="starwars"> Star Wars</label>
+      </div>
+    </div>
+
+    <div class="modal-close"><button id="closeSettings">Close</button></div>
+  </div>
+</div>
+
+<script>
+const centerStage = document.getElementById('centerStage');
+const conversation = document.getElementById('conversation');
+const promptInput = document.getElementById('promptInput');
+const sendBtn = document.getElementById('sendBtn');
+const stopBtn = document.getElementById('stopBtn');
+const recentsEl = document.getElementById('recents');
+const modelSelect = document.getElementById('modelSelect');
+const fileInput = document.getElementById('fileInput');
+const attachBtn = document.getElementById('attachBtn');
+const attachPreview = document.getElementById('attachPreview');
+const attachPreviewImg = document.getElementById('attachPreviewImg');
+const attachPreviewLabel = document.getElementById('attachPreviewLabel');
+const attachRemoveBtn = document.getElementById('attachRemoveBtn');
+
+let visionModelName = null;   // populated by loadModels()
+let pendingAttachment = null; // { b64, path, url } once uploaded
+
+// --- minimal, dependency-free Markdown renderer for LLM replies ---
+function escapeHtml(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+function renderMarkdown(raw) {
+  const codeBlocks = [];
+  // A closing fence must be a standalone line (just backticks, no trailing
+  // text) -- otherwise an inner ```lang fence inside a malformed nested
+  // block gets mistaken for the closer, leaving the real content stranded
+  // as plain text between two empty blocks.
+  let text = raw.replace(/```(\w*)\n([\s\S]*?)\n```(?:\n|$)/g, (m, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push(`<pre class="code-block"><code>${escapeHtml(code)}</code></pre>`);
+    return ` CODEBLOCK${idx} `;
+  });
+  text = escapeHtml(text);
+  text = text.replace(/`([^`]+)`/g, (m, c) => `<code class="inline-code">${c}</code>`);
+  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/(?<!\*)\*([^*\n]+)\*(?!\*)/g, '<em>$1</em>');
+  text = text.replace(/^### (.*)$/gm, '<h4>$1</h4>');
+  text = text.replace(/^## (.*)$/gm, '<h3>$1</h3>');
+  text = text.replace(/^# (.*)$/gm, '<h2>$1</h2>');
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+  text = text.replace(/(^|\n)((?:- .*(?:\n|$))+)/g, (m, pre, block) => {
+    const items = block.trim().split('\n').map(l => `<li>${l.replace(/^- /, '')}</li>`).join('');
+    return `${pre}<ul>${items}</ul>`;
+  });
+  text = text.replace(/(^|\n)((?:\d+\. .*(?:\n|$))+)/g, (m, pre, block) => {
+    const items = block.trim().split('\n').map(l => `<li>${l.replace(/^\d+\. /, '')}</li>`).join('');
+    return `${pre}<ol>${items}</ol>`;
+  });
+  text = text.replace(/\n/g, '<br>');
+  text = text.replace(/ CODEBLOCK(\d+) /g, (m, idx) => codeBlocks[parseInt(idx)]);
+  return text;
+}
+
+function addBubble(role, text, pending, imageUrl) {
+  const b = document.createElement('div');
+  b.className = 'bubble ' + role + (pending ? ' pending' : '');
+  if (pending) {
+    b.innerHTML = '<span class="thinking-dots">Thinking</span>';
+  } else {
+    const imgHtml = imageUrl ? `<img class="bubble-image" src="${imageUrl}" alt="attached image">` : '';
+    b.innerHTML = imgHtml + renderMarkdown(text);
+  }
+  conversation.appendChild(b);
+  conversation.scrollTop = conversation.scrollHeight;
+  return b;
+}
+
+// --- Image upload (client-side selection -> /api/upload -> attached to next message) ---
+attachBtn.addEventListener('click', () => fileInput.click());
+
+fileInput.addEventListener('change', async () => {
+  const file = fileInput.files[0];
+  fileInput.value = '';
+  if (!file) return;
+
+  attachPreviewLabel.textContent = 'Uploading…';
+  attachPreview.style.display = 'flex';
+
+  const formData = new FormData();
+  formData.append('file', file);
+  try {
+    const resp = await fetch('/api/upload', { method: 'POST', body: formData });
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    pendingAttachment = { b64: data.b64, path: data.path, url: data.url };
+    attachPreviewImg.src = data.url;
+    attachPreviewImg.style.display = 'block';
+    let label = file.name;
+    if (visionModelName && (!modelSelect.value || modelSelect.value !== visionModelName)) {
+      label += ` — will use ${visionModelName} for this message`;
+    }
+    attachPreviewLabel.textContent = label;
+  } catch (e) {
+    attachPreviewLabel.textContent = 'Upload failed: ' + e;
+    attachPreviewImg.style.display = 'none';
+    pendingAttachment = null;
+  }
+});
+
+attachRemoveBtn.addEventListener('click', () => {
+  pendingAttachment = null;
+  attachPreview.style.display = 'none';
+});
+
+function speakText(text) {
+  if (!window.speechSynthesis) {
+    alert('Speech synthesis is not supported in this browser.');
+    return;
+  }
+  window.speechSynthesis.cancel();
+  const plain = text.replace(/<[^>]+>/g, ' ');
+  window.speechSynthesis.speak(new SpeechSynthesisUtterance(plain));
+}
+
+function addBubbleActions(bubble, getText) {
+  const actions = document.createElement('div');
+  actions.className = 'bubble-actions';
+
+  const copyBtn = document.createElement('button');
+  copyBtn.textContent = '📋 Copy';
+  copyBtn.addEventListener('click', () => {
+    navigator.clipboard.writeText(getText()).catch(() => {});
+    copyBtn.textContent = '✓ Copied';
+    setTimeout(() => { copyBtn.textContent = '📋 Copy'; }, 1200);
+  });
+  actions.appendChild(copyBtn);
+
+  const speakBtn = document.createElement('button');
+  speakBtn.textContent = '🔊 Speak';
+  speakBtn.addEventListener('click', () => speakText(getText()));
+  actions.appendChild(speakBtn);
+
+  bubble.appendChild(actions);
+}
+
+function showConversation() {
+  centerStage.style.display = 'none';
+  conversation.classList.add('active');
+}
+
+let activeAbortController = null;
+
+async function streamReply(promptText, bubble, attachment) {
+  const composer = document.querySelector('.composer');
+  composer.classList.add('busy');
+  sendBtn.style.display = 'none';
+  stopBtn.style.display = 'flex';
+  let rawText = '';
+  let firstChunk = true;
+  let stoppedByUser = false;
+
+  // If an image is attached and the currently selected model has no vision
+  // capability, route just this request to a vision-capable model instead.
+  let effectiveModel = modelSelect.value || null;
+  if (attachment && visionModelName && effectiveModel !== visionModelName) {
+    effectiveModel = visionModelName;
+  }
+
+  activeAbortController = new AbortController();
+
+  try {
+    const resp = await fetch('/api/chat/stream', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: activeAbortController.signal,
+      body: JSON.stringify({
+        message: promptText,
+        model: effectiveModel,
+        image_b64: attachment ? attachment.b64 : null,
+        image_path: attachment ? attachment.path : null,
+      })
+    });
+    if (!resp.ok || !resp.body) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(data.error || ('HTTP ' + resp.status));
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+
+    const handleEvent = (evt) => {
+      if (evt.type === 'chunk') {
+        if (firstChunk) {
+          bubble.classList.remove('pending');
+          bubble.innerHTML = '';
+          firstChunk = false;
+        }
+        rawText += evt.text;
+        bubble.innerHTML = renderMarkdown(rawText);
+        conversation.scrollTop = conversation.scrollHeight;
+      } else if (evt.type === 'done') {
+        rawText = evt.reply || rawText;
+        bubble.classList.remove('pending');
+        bubble.innerHTML = renderMarkdown(rawText);
+        const seconds = evt.total_duration ? (evt.total_duration / 1e9).toFixed(1) : '?';
+        const tokens = evt.eval_count != null ? evt.eval_count : '?';
+        const stats = document.createElement('div');
+        stats.className = 'bubble-stats';
+        stats.innerHTML = `<span>${seconds}s · ${tokens} tokens</span>`;
+        bubble.appendChild(stats);
+        addBubbleActions(bubble, () => rawText);
+      } else if (evt.type === 'error') {
+        bubble.classList.remove('pending');
+        bubble.innerHTML = 'Error: ' + escapeHtml(evt.error);
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      const lines = buf.split('\n');
+      buf = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        handleEvent(JSON.parse(line));
+      }
+    }
+    if (buf.trim()) {
+      try { handleEvent(JSON.parse(buf)); } catch (e) { /* ignore trailing partial */ }
+    }
+  } catch (e) {
+    bubble.classList.remove('pending');
+    if (e.name === 'AbortError') {
+      stoppedByUser = true;
+      // Keep whatever text already streamed in; just mark it as cut short
+      // instead of overwriting it with an error.
+      bubble.innerHTML = renderMarkdown(rawText) + '<div class="bubble-stats">Stopped.</div>';
+    } else {
+      bubble.innerHTML = 'Error: ' + escapeHtml(String(e));
+    }
+  } finally {
+    composer.classList.remove('busy');
+    sendBtn.style.display = 'flex';
+    stopBtn.style.display = 'none';
+    activeAbortController = null;
+  }
+  loadRecents();
+}
+
+async function sendMessage() {
+  const text = promptInput.value.trim();
+  if (!text) return;
+  const attachment = pendingAttachment;
+  promptInput.value = '';
+  pendingAttachment = null;
+  attachPreview.style.display = 'none';
+
+  showConversation();
+  addBubble('user', text, false, attachment ? attachment.url : null);
+  const pending = addBubble('assistant', '', true);
+  await streamReply(text, pending, attachment);
+}
+
+// --- Voice input (Web Speech API, client-side only) ---
+const micBtn = document.getElementById('micBtn');
+let recognizer = null;
+let listening = false;
+
+function getSpeechRecognitionCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+micBtn.addEventListener('click', () => {
+  const Ctor = getSpeechRecognitionCtor();
+  if (!Ctor) {
+    alert('Speech recognition is not supported in this browser.');
+    return;
+  }
+  if (listening) {
+    recognizer && recognizer.stop();
+    return;
+  }
+  recognizer = new Ctor();
+  recognizer.lang = 'en-US';
+  recognizer.interimResults = true;
+  recognizer.continuous = false;
+
+  recognizer.onstart = () => {
+    listening = true;
+    micBtn.classList.add('listening');
+  };
+  recognizer.onresult = (event) => {
+    let transcript = '';
+    for (let i = 0; i < event.results.length; i++) {
+      transcript += event.results[i][0].transcript;
+    }
+    promptInput.value = transcript;
+  };
+  recognizer.onerror = () => {
+    listening = false;
+    micBtn.classList.remove('listening');
+  };
+  recognizer.onend = () => {
+    listening = false;
+    micBtn.classList.remove('listening');
+  };
+  recognizer.start();
+});
+
+sendBtn.addEventListener('click', sendMessage);
+stopBtn.addEventListener('click', () => {
+  if (activeAbortController) activeAbortController.abort();
+});
+promptInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendMessage(); });
+
+document.getElementById('newChatBtn').addEventListener('click', () => {
+  conversation.innerHTML = '';
+  conversation.classList.remove('active');
+  centerStage.style.display = 'flex';
+});
+
+document.getElementById('refreshBtn').addEventListener('click', loadRecents);
+
+async function loadTurn(entryId) {
+  showConversation();
+  conversation.innerHTML = '';
+  addBubble('assistant', 'Loading…', true);
+  try {
+    const resp = await fetch('/api/turn/' + entryId);
+    const data = await resp.json();
+    conversation.innerHTML = '';
+    if (data.error || !data.turn) {
+      addBubble('assistant', 'Could not load that turn: ' + (data.error || 'unknown'));
+      return;
+    }
+    data.turn.forEach(t => {
+      const b = addBubble(t.role === 'user' ? 'user' : 'assistant', t.content, false, t.image_url);
+      if (t.role === 'assistant') addBubbleActions(b, () => t.content);
+    });
+  } catch (e) {
+    conversation.innerHTML = '';
+    addBubble('assistant', 'Error loading turn: ' + e);
+  }
+}
+
+let cachedRecents = [];
+
+function renderRecents(filterText) {
+  const needle = (filterText || '').trim().toLowerCase();
+  recentsEl.innerHTML = '';
+  cachedRecents
+    .filter(r => !needle || r.content.toLowerCase().includes(needle))
+    .forEach(r => {
+      const div = document.createElement('div');
+      div.className = 'recent-item';
+      div.textContent = (r.image_url ? '🖼 ' : '') + r.content;
+      div.title = r.content;
+      div.addEventListener('click', () => loadTurn(r.id));
+      recentsEl.appendChild(div);
+    });
+}
+
+async function loadRecents() {
+  try {
+    const resp = await fetch('/api/recents');
+    const data = await resp.json();
+    cachedRecents = (data.recents || []).slice().reverse();
+    renderRecents(document.getElementById('recentsSearch').value);
+  } catch (e) { /* non-fatal */ }
+}
+
+document.getElementById('recentsSearch').addEventListener('input', (e) => renderRecents(e.target.value));
+
+async function loadModels() {
+  try {
+    const resp = await fetch('/api/models');
+    const data = await resp.json();
+    if (!data.models) return;
+    visionModelName = data.vision_model || null;
+    modelSelect.innerHTML = '';
+    data.models.forEach(name => {
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name + (name === visionModelName ? ' (vision)' : '');
+      if (name === data.current) opt.selected = true;
+      modelSelect.appendChild(opt);
+    });
+  } catch (e) { /* keep default option */ }
+}
+
+const modalBackdrop = document.getElementById('modalBackdrop');
+document.getElementById('memoryFilesBtn').addEventListener('click', async () => {
+  modalBackdrop.classList.add('active');
+  const fileList = document.getElementById('fileList');
+  fileList.textContent = 'Loading…';
+  try {
+    const resp = await fetch('/api/memory-files');
+    const data = await resp.json();
+    fileList.innerHTML = '';
+    (data.files || []).forEach(f => {
+      const row = document.createElement('div');
+      row.className = 'file-row';
+      row.innerHTML = `<code>${f.path}</code><div class="title">${f.title}</div>`;
+      fileList.appendChild(row);
+    });
+  } catch (e) {
+    fileList.textContent = 'Failed to load: ' + e;
+  }
+});
+document.getElementById('closeModal').addEventListener('click', () => modalBackdrop.classList.remove('active'));
+
+// --- Settings: theme (light / system / dark) ---
+const THEME_KEY = 'memoryConsoleTheme';
+const darkMediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
+let currentThemePref = 'system';
+
+function getStoredTheme() {
+  try { return localStorage.getItem(THEME_KEY) || 'system'; } catch (e) { return 'system'; }
+}
+function setStoredTheme(pref) {
+  try { localStorage.setItem(THEME_KEY, pref); } catch (e) { /* ignore */ }
+}
+function resolveAndApplyTheme(pref) {
+  const effective = pref === 'system'
+    ? (darkMediaQuery.matches ? 'dark' : 'light')
+    : pref;
+  if (effective === 'light') {
+    document.documentElement.setAttribute('data-theme', 'light');
+  } else {
+    document.documentElement.removeAttribute('data-theme');
+  }
+}
+
+currentThemePref = getStoredTheme();
+resolveAndApplyTheme(currentThemePref);
+darkMediaQuery.addEventListener('change', () => {
+  if (currentThemePref === 'system') resolveAndApplyTheme('system');
+});
+
+document.querySelectorAll('#themeOptions input[name="theme"]').forEach(input => {
+  input.addEventListener('change', () => {
+    currentThemePref = input.value;
+    setStoredTheme(currentThemePref);
+    resolveAndApplyTheme(currentThemePref);
+  });
+});
+
+// --- Settings: background animation (none / matrix / star wars) ---
+// Generic, algorithmically-generated effects (falling characters / a
+// starfield) evoking each aesthetic -- no copyrighted footage, logos, or text.
+const BG_KEY = 'memoryConsoleBgAnimation';
+const bgCanvas = document.getElementById('bgCanvas');
+const bgCtx = bgCanvas.getContext('2d');
+let stopBgAnimation = null;
+
+function resizeBgCanvas() {
+  bgCanvas.width = window.innerWidth;
+  bgCanvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resizeBgCanvas);
+
+function startMatrixAnimation() {
+  resizeBgCanvas();
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
+  const fontSize = 16;
+  let columns = Math.floor(bgCanvas.width / fontSize);
+  let drops = new Array(columns).fill(1);
+
+  const id = setInterval(() => {
+    bgCtx.fillStyle = 'rgba(0,0,0,0.08)';
+    bgCtx.fillRect(0, 0, bgCanvas.width, bgCanvas.height);
+    bgCtx.fillStyle = '#00ff41';
+    bgCtx.font = fontSize + 'px monospace';
+    for (let i = 0; i < drops.length; i++) {
+      const ch = chars[Math.floor(Math.random() * chars.length)];
+      bgCtx.fillText(ch, i * fontSize, drops[i] * fontSize);
+      if (drops[i] * fontSize > bgCanvas.height && Math.random() > 0.975) drops[i] = 0;
+      drops[i]++;
+    }
+  }, 40);
+
+  return () => clearInterval(id);
+}
+
+function startStarWarsAnimation() {
+  resizeBgCanvas();
+  const numStars = 400;
+  let stars = [];
+  for (let i = 0; i < numStars; i++) {
+    stars.push({
+      x: (Math.random() - 0.5) * bgCanvas.width,
+      y: (Math.random() - 0.5) * bgCanvas.height,
+      z: Math.random() * bgCanvas.width,
+    });
+  }
+
+  const id = setInterval(() => {
+    bgCtx.fillStyle = 'rgba(0,0,0,0.25)';
+    bgCtx.fillRect(0, 0, bgCanvas.width, bgCanvas.height);
+    const cx = bgCanvas.width / 2, cy = bgCanvas.height / 2;
+    bgCtx.fillStyle = '#fff';
+    for (const star of stars) {
+      star.z -= 6;
+      if (star.z <= 0) {
+        star.x = (Math.random() - 0.5) * bgCanvas.width;
+        star.y = (Math.random() - 0.5) * bgCanvas.height;
+        star.z = bgCanvas.width;
+      }
+      const k = 128 / star.z;
+      const sx = star.x * k + cx;
+      const sy = star.y * k + cy;
+      if (sx >= 0 && sx <= bgCanvas.width && sy >= 0 && sy <= bgCanvas.height) {
+        const size = Math.max((1 - star.z / bgCanvas.width) * 3, 0.5);
+        bgCtx.beginPath();
+        bgCtx.arc(sx, sy, size, 0, Math.PI * 2);
+        bgCtx.fill();
+      }
+    }
+  }, 30);
+
+  return () => clearInterval(id);
+}
+
+function setBackgroundAnimation(kind, persist) {
+  if (stopBgAnimation) { stopBgAnimation(); stopBgAnimation = null; }
+  bgCanvas.classList.remove('active');
+  document.querySelector('.main').classList.remove('bg-animated');
+  bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
+
+  if (kind === 'matrix') {
+    bgCanvas.classList.add('active');
+    document.querySelector('.main').classList.add('bg-animated');
+    stopBgAnimation = startMatrixAnimation();
+  } else if (kind === 'starwars') {
+    bgCanvas.classList.add('active');
+    document.querySelector('.main').classList.add('bg-animated');
+    stopBgAnimation = startStarWarsAnimation();
+  }
+  if (persist !== false) {
+    try { localStorage.setItem(BG_KEY, kind); } catch (e) { /* ignore */ }
+  }
+}
+
+function getStoredBgAnimation() {
+  try { return localStorage.getItem(BG_KEY) || 'none'; } catch (e) { return 'none'; }
+}
+
+document.querySelectorAll('#bgOptions input[name="bganim"]').forEach(input => {
+  input.addEventListener('change', () => setBackgroundAnimation(input.value));
+});
+
+// restore persisted animation choice on load (without re-writing storage)
+setBackgroundAnimation(getStoredBgAnimation(), false);
+
+// --- Settings modal open/close ---
+const settingsBackdrop = document.getElementById('settingsBackdrop');
+document.getElementById('settingsBtn').addEventListener('click', () => {
+  const themeInput = document.querySelector(`#themeOptions input[value="${currentThemePref}"]`);
+  if (themeInput) themeInput.checked = true;
+  const bgInput = document.querySelector(`#bgOptions input[value="${getStoredBgAnimation()}"]`);
+  if (bgInput) bgInput.checked = true;
+  settingsBackdrop.classList.add('active');
+});
+document.getElementById('closeSettings').addEventListener('click', () => settingsBackdrop.classList.remove('active'));
+
+loadRecents();
+loadModels();
+</script>
+</body>
+</html>
