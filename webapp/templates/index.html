@@ -957,22 +957,34 @@ async function loadRecents() {
 
 document.getElementById('recentsSearch').addEventListener('input', (e) => renderRecents(e.target.value));
 
-async function loadModels() {
+let modelsLoaded = false;
+
+async function loadModels(attempt = 0) {
   try {
-    const resp = await fetch('/api/models');
+    const resp = await fetch('/api/models', { cache: 'no-store' });
     const data = await resp.json();
-    if (!data.models) return;
+    if (!data.models || !data.models.length) throw new Error(data.error || 'no models');
     visionModelName = data.vision_model || null;
+    const prev = modelSelect.value;
     modelSelect.innerHTML = '';
     data.models.forEach(name => {
       const opt = document.createElement('option');
       opt.value = name;
       opt.textContent = name + (name === visionModelName ? ' (vision)' : '');
-      if (name === data.current) opt.selected = true;
+      if (name === (prev || data.current)) opt.selected = true;
       modelSelect.appendChild(opt);
     });
-  } catch (e) { /* keep default option */ }
+    modelsLoaded = true;
+  } catch (e) {
+    // A transient failure at page load (server or Ollama mid-restart) must not
+    // strand the dropdown on its single default option — retry, then lazy-load
+    // on interaction.
+    if (attempt < 4) setTimeout(() => loadModels(attempt + 1), 1500 * (attempt + 1));
+  }
 }
+// Re-fetch if the list never populated and the user reaches for it.
+modelSelect.addEventListener('mousedown', () => { if (!modelsLoaded) loadModels(); });
+window.addEventListener('focus', () => { if (!modelsLoaded) loadModels(); });
 
 const modalBackdrop = document.getElementById('modalBackdrop');
 document.getElementById('memoryFilesBtn').addEventListener('click', async () => {

@@ -91,11 +91,13 @@ def is_cloud_model(name: str | None) -> bool:
     return tag == "cloud" or tag.endswith("-cloud")
 
 
-def _host_for_model(model: str | None) -> str:
-    """Routes cloud models to OLLAMA_CLOUD_HOST (a stock Ollama that can proxy
-    them); everything else goes to the primary OLLAMA_HOST."""
+def _host_for_model(model: str | None, has_image: bool = False) -> str:
+    """Routes to OLLAMA_CLOUD_HOST (a modern stock Ollama) for ':cloud' models
+    AND for any image request — the primary host runs the IPEX-LLM build whose
+    llama.cpp is too old for newer vision architectures (e.g. qwen3vl). Plain
+    text goes to the fast primary OLLAMA_HOST."""
     name = model or OLLAMA_MODEL
-    if OLLAMA_CLOUD_HOST and is_cloud_model(name):
+    if OLLAMA_CLOUD_HOST and (is_cloud_model(name) or has_image):
         return OLLAMA_CLOUD_HOST
     return OLLAMA_HOST
 
@@ -245,7 +247,7 @@ def ask_qwen_stream(prompt: str, context: str = "", history: list | None = None,
     messages.append(user_msg)
 
     resp = requests.post(
-        f"{_host_for_model(model)}/api/chat",
+        f"{_host_for_model(model, has_image=bool(image_b64))}/api/chat",
         json={"model": name, "messages": messages, "stream": True},
         timeout=timeout,
         stream=True,
@@ -324,13 +326,23 @@ def list_models_detailed() -> list[dict]:
 
 
 def first_vision_model(detailed: list[dict] | None = None) -> str | None:
-    """Returns the name of the first model on the host advertising vision
-    capability, or None if none do."""
+    """Returns the best available vision-capable model, or None. Prefers a local
+    Ollama model (free, reliable), then OpenRouter, then an Ollama :cloud model
+    (often needs a paid Ollama plan -> 402), so image messages don't auto-route
+    to a model the user can't actually call."""
     detailed = detailed if detailed is not None else list_models_detailed()
-    for m in detailed:
-        if "vision" in m.get("capabilities", []):
-            return m["name"]
-    return None
+    vision = [m["name"] for m in detailed if "vision" in (m.get("capabilities") or [])]
+    if not vision:
+        return None
+
+    def rank(name: str) -> int:
+        if is_openrouter_model(name):
+            return 0 if OPENROUTER_API_KEY else 3   # fast + reliable when a key is set
+        if is_cloud_model(name):
+            return 2                                # Ollama :cloud — may need a paid plan
+        return 1                                    # local Ollama (works but CPU-slow here)
+
+    return min(vision, key=rank)
 
 
 def get_connection():
