@@ -15,8 +15,8 @@ import os
 import re
 import shlex
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from threading import Lock
+from queue import Queue
+from threading import Lock, Semaphore, Thread
 from pathlib import Path
 
 import psycopg2
@@ -55,6 +55,11 @@ RESEARCH_ORCHESTRATOR_MODEL = os.getenv(
 RESEARCH_MAX_SUBTASKS = int(os.getenv("RESEARCH_MAX_SUBTASKS", "5"))
 RESEARCH_SUBTASK_TIMEOUT = int(os.getenv("RESEARCH_SUBTASK_TIMEOUT", "200"))
 RESEARCH_MAX_PARALLEL = int(os.getenv("RESEARCH_MAX_PARALLEL", "4"))
+# v3: a subagent may split its question further, up to this depth (1 = the root
+# subtasks only, no recursion). RESEARCH_MAX_NODES caps total agents per run.
+RESEARCH_MAX_DEPTH = int(os.getenv("RESEARCH_MAX_DEPTH", "2"))
+RESEARCH_MAX_NODES = int(os.getenv("RESEARCH_MAX_NODES", "24"))
+RESEARCH_DEDUP = os.getenv("RESEARCH_DEDUP", "1") != "0"
 DATABASE_URL = os.getenv("DATABASE_URL")
 MEMORY_DIR = Path(__file__).parent / "memory"
 IMAGES_DIR = Path(__file__).parent / "webapp" / "images"
@@ -393,10 +398,16 @@ def ensure_schema():
                 model TEXT NOT NULL,
                 note TEXT,
                 status TEXT NOT NULL DEFAULT 'running',
-                ms INTEGER
+                ms INTEGER,
+                depth INTEGER NOT NULL DEFAULT 1,
+                path TEXT
             )
             """
         )
+        cur.execute("ALTER TABLE research_tasks ADD COLUMN IF NOT EXISTS depth INTEGER NOT NULL DEFAULT 1")
+        cur.execute("ALTER TABLE research_tasks ADD COLUMN IF NOT EXISTS path TEXT")
+        cur.execute("ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS findings_raw INTEGER")
+        cur.execute("ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS findings_distinct INTEGER")
         conn.commit()
 
 
@@ -1327,11 +1338,31 @@ thoroughly and concretely. Format as a short brief: several '- ' bullet key
 findings, then a final '- Caveats:' bullet for anything uncertain or unknown. Be
 specific — names, numbers, mechanisms. If you do not know, say so; do not guess."""
 
+SUBAGENT_SPLIT_HINT = """
+
+If — and only if — this question genuinely has 2 or 3 independent parts that each
+deserve their own focused investigation, do NOT answer it yourself. Instead reply
+with exactly one line:
+SPLIT: [{{"question": "<part>", "model": "<model name or omit>"}}, ...]
+Otherwise answer it directly as instructed above."""
+
+SUBAGENT_SYNTH = """You are a research specialist. Your sub-agents investigated the
+parts of your question. Write your brief for the parent: merge their findings into
+'- ' bullets, drop repetition, and end with '- Caveats:'. Do not invent anything
+they did not report."""
+
 SYNTH_SYSTEM = """You are a research lead writing the final answer from your team's
-briefs. Produce a cohesive report that directly answers the user's question:
-integrate the findings, call out where the briefs agree, disagree, or leave
-gaps, and end with a short '## Bottom line'. Use markdown headings and bullets.
-Do not merely concatenate the briefs and do not invent facts they lack."""
+de-duplicated findings. Produce a cohesive report that directly answers the user's
+question: integrate the findings, call out where they agree, disagree, or leave
+gaps, and end with a short '## Bottom line'. Use markdown headings and bullets. Do
+not merely restate the findings list and do not invent facts it lacks."""
+
+DEDUP_SYSTEM = """You are a research editor. From the briefs below, produce ONE
+de-duplicated list of distinct findings. Merge findings that make the same point —
+even if worded differently or from different sub-questions — into a single bullet,
+and tag that bullet with every [path] that supports it, e.g. "(from 1, 2.1)". Drop
+bullets that only restate a question. Output markdown bullets only, one finding
+per line, most important first."""
 
 
 def _available_models() -> list[str]:
@@ -1381,25 +1412,140 @@ def _research_save_plan(run_id, plan):
         conn.commit()
 
 
-def _research_add_task(run_id, seq, question, model):
+def _research_add_task(run_id, seq, question, model, depth=1, path=None):
     with get_connection() as conn, conn.cursor() as cur:
-        cur.execute("INSERT INTO research_tasks (run_id, seq, question, model) "
-                    "VALUES (%s, %s, %s, %s)", (run_id, seq, question, model))
+        cur.execute("INSERT INTO research_tasks (run_id, seq, question, model, depth, path) "
+                    "VALUES (%s, %s, %s, %s, %s, %s)", (run_id, seq, question, model, depth, path))
         conn.commit()
 
 
-def _research_update_task(run_id, seq, note, status, ms):
+def _research_update_task(run_id, path, note, status, ms):
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute("UPDATE research_tasks SET note = %s, status = %s, ms = %s "
-                    "WHERE run_id = %s AND seq = %s", (note, status, ms, run_id, seq))
+                    "WHERE run_id = %s AND path = %s", (note, status, ms, run_id, path))
         conn.commit()
 
 
-def _research_finish(run_id, status, report):
+def _research_finish(run_id, status, report, raw=None, distinct=None):
     with get_connection() as conn, conn.cursor() as cur:
-        cur.execute("UPDATE research_runs SET status = %s, report = %s WHERE id = %s",
-                    (status, report, run_id))
+        cur.execute("UPDATE research_runs SET status = %s, report = %s, "
+                    "findings_raw = %s, findings_distinct = %s WHERE id = %s",
+                    (status, report, raw, distinct, run_id))
         conn.commit()
+
+
+# --- v3: recursive research tree, shared scratchpad, finding dedup ----------
+
+def _truncate(s: str, n: int) -> str:
+    s = s or ""
+    return s if len(s) <= n else s[:n].rsplit(" ", 1)[0] + " …"
+
+
+class _ResearchTree:
+    """Runs the subagent tree: nodes are plain threads, model calls are gated
+    (local models serialised through a lock, cloud/OpenRouter through a
+    semaphore). Events are pushed onto `q` for the streaming generator to drain.
+    A node may return `SPLIT: [...]` (up to RESEARCH_MAX_DEPTH) to spawn children;
+    it then writes its own brief from theirs. All briefs land in a shared
+    scratchpad that later nodes and the dedup step read."""
+
+    def __init__(self, run_id, orch, available, timeout):
+        self.run_id, self.orch, self.available, self.timeout = run_id, orch, available, timeout
+        self.q = Queue()
+        self.local_lock = Lock()
+        self.cloud_sem = Semaphore(max(1, RESEARCH_MAX_PARALLEL))
+        self.scratch, self.scratch_lock = [], Lock()
+        self.count, self.count_lock = 0, Lock()
+
+    def budget(self) -> bool:
+        with self.count_lock:
+            if self.count >= RESEARCH_MAX_NODES:
+                return False
+            self.count += 1
+            return True
+
+    def _ask(self, model, system, user):
+        gate = self.local_lock if _backend_of(model) == "ollama_local" else self.cloud_sem
+        with gate:
+            return ask_qwen(user, context=system, model=model, timeout=self.timeout)
+
+    def _scratch_context(self) -> str:
+        with self.scratch_lock:
+            recent = self.scratch[-8:]
+        if not recent:
+            return ""
+        body = "\n".join(f"[{s['path']}] {s['question']}\n{_truncate(s['answer'], 400)}" for s in recent)
+        return f"PRIOR FINDINGS FROM THE TEAM (build on these, don't repeat them):\n{body}\n\n"
+
+    def run_node(self, path: str, question: str, model: str, depth: int, out: list, idx: int):
+        t0 = time.time()
+        self.q.put({"type": "task", "path": path, "model": model, "depth": depth, "state": "run"})
+        _research_add_task(self.run_id, int(path.split(".")[0]), question, model, depth, path)
+        try:
+            system = SUBAGENT_SYSTEM + (SUBAGENT_SPLIT_HINT if depth < RESEARCH_MAX_DEPTH else "")
+            raw = self._ask(model, system, self._scratch_context() + f"Your question:\n{question}")
+            m = re.match(r"\s*SPLIT:\s*(\[.*])\s*$", raw, re.S)
+            if m and depth < RESEARCH_MAX_DEPTH:
+                try:
+                    kids = json.loads(m.group(1))[:3]
+                except json.JSONDecodeError:
+                    kids = []
+                kids = [k for k in kids if (k or {}).get("question")]
+                if kids:
+                    child_out = self._run_children(path, kids, depth + 1)
+                    self.q.put({"type": "spawn", "path": path, "children": len(child_out)})
+                    briefs = "\n\n".join(f"- {c['question']}\n{c['answer']}" for c in child_out)
+                    answer = self._ask(model, SUBAGENT_SYNTH,
+                                       f"Your question:\n{question}\n\nSub-agent briefs:\n{briefs}")
+                else:
+                    answer = self._ask(model, SUBAGENT_SYSTEM, f"Your question:\n{question}")
+            else:
+                answer = raw
+            with self.scratch_lock:
+                self.scratch.append({"path": path, "question": question, "answer": answer})
+            _research_update_task(self.run_id, path, answer, "done", int((time.time() - t0) * 1000))
+            self.q.put({"type": "task", "path": path, "model": model, "depth": depth,
+                        "state": "done", "ms": int((time.time() - t0) * 1000)})
+            out[idx] = {"path": path, "question": question, "answer": answer}
+        except Exception as e:
+            note = f"(could not be answered: {e})"
+            _research_update_task(self.run_id, path, note, "error", int((time.time() - t0) * 1000))
+            self.q.put({"type": "task", "path": path, "model": model, "depth": depth,
+                        "state": "error", "ms": int((time.time() - t0) * 1000)})
+            out[idx] = {"path": path, "question": question, "answer": note}
+
+    def _run_children(self, parent_path, kids, depth):
+        out = [None] * len(kids)
+        threads = []
+        for i, k in enumerate(kids):
+            if not self.budget():
+                out[i] = {"path": f"{parent_path}.{i + 1}", "question": k.get("question", ""),
+                          "answer": "(skipped: research node budget reached)"}
+                continue
+            model = _pick_model(k.get("model"), self.available, self.orch)
+            t = Thread(target=self.run_node,
+                       args=(f"{parent_path}.{i + 1}", k["question"], model, depth, out, i))
+            t.start()
+            threads.append(t)
+        for t in threads:
+            t.join()
+        return [o for o in out if o]
+
+
+def _dedup_findings(model, question, scratch, timeout):
+    """LLM merge of overlapping findings across all briefs -> a single distinct
+    list. Returns {text, raw, distinct}. `raw`/`distinct` are bullet counts."""
+    briefs = "\n\n".join(f"[{s['path']}] {s['question']}\n{s['answer']}" for s in scratch)
+    raw = sum(len(re.findall(r"(?m)^\s*[-*]\s+\S", s["answer"])) for s in scratch)
+    if not RESEARCH_DEDUP or not briefs.strip():
+        return {"text": briefs, "raw": raw, "distinct": raw}
+    try:
+        text = ask_qwen(f"Question under research:\n{question}\n\nBriefs:\n{briefs}",
+                        context=DEDUP_SYSTEM, model=model, timeout=timeout)
+    except Exception:
+        return {"text": briefs, "raw": raw, "distinct": raw}
+    distinct = len(re.findall(r"(?m)^\s*[-*]\s+\S", text)) or raw
+    return {"text": text, "raw": raw, "distinct": distinct}
 
 
 def research_stream(question: str, working_dir: str | None = None,
@@ -1430,61 +1576,59 @@ def research_stream(question: str, working_dir: str | None = None,
         yield {"type": "error", "error": msg}
         return
 
-    subtasks, notes = [], {}
+    subtasks = []
     for i, st in enumerate(raw, 1):
         q = (st.get("question") or "").strip()
         if not q:
             continue
-        picked = _pick_model(st.get("model"), available, orch)
-        subtasks.append({"id": i, "question": q, "model": picked})
-        _research_add_task(run_id, i, q, picked)
+        subtasks.append({"id": i, "question": q,
+                         "model": _pick_model(st.get("model"), available, orch)})
     _research_save_plan(run_id, plan.get("plan", ""))
     yield {"type": "plan", "text": plan.get("plan", ""),
-           "subtasks": [{"id": s["id"], "model": s["model"], "question": s["question"]}
-                        for s in subtasks]}
+           "subtasks": [{"id": s["id"], "path": str(s["id"]), "model": s["model"],
+                         "question": s["question"]} for s in subtasks]}
 
-    local_lock = Lock()
+    # --- run the tree: one thread per root subtask, recursion inside ---
+    tree = _ResearchTree(run_id, orch, available, timeout)
+    roots = [None] * len(subtasks)
+    threads = []
+    for i, s in enumerate(subtasks):
+        tree.budget()
+        t = Thread(target=tree.run_node,
+                   args=(str(s["id"]), s["question"], s["model"], 1, roots, i))
+        t.start()
+        threads.append(t)
 
-    def run_one(s):
-        t0 = time.time()
-        try:
-            if _backend_of(s["model"]) == "ollama_local":
-                with local_lock:
-                    note = ask_qwen(s["question"], context=SUBAGENT_SYSTEM,
-                                    model=s["model"], timeout=timeout)
-            else:
-                note = ask_qwen(s["question"], context=SUBAGENT_SYSTEM,
-                                model=s["model"], timeout=timeout)
-            return s, note, None, int((time.time() - t0) * 1000)
-        except Exception as e:
-            return s, None, str(e), int((time.time() - t0) * 1000)
+    def _join_all():
+        for t in threads:
+            t.join()
+        tree.q.put({"__done__": True})
 
-    with ThreadPoolExecutor(max_workers=min(RESEARCH_MAX_PARALLEL, len(subtasks) or 1)) as ex:
-        for fut in as_completed([ex.submit(run_one, s) for s in subtasks]):
-            s, note, err, ms = fut.result()
-            if err:
-                notes[s["id"]] = f"(could not be answered: {err})"
-                _research_update_task(run_id, s["id"], notes[s["id"]], "error", ms)
-                yield {"type": "task", "id": s["id"], "model": s["model"], "state": "error", "ms": ms}
-            else:
-                notes[s["id"]] = note
-                _research_update_task(run_id, s["id"], note, "done", ms)
-                yield {"type": "task", "id": s["id"], "model": s["model"], "state": "done", "ms": ms}
+    Thread(target=_join_all, daemon=True).start()
+    while True:
+        ev = tree.q.get()
+        if ev.get("__done__"):
+            break
+        yield ev
 
+    # --- dedup overlapping findings across the whole tree ---
+    yield {"type": "status", "text": "De-duplicating findings…"}
+    merged = _dedup_findings(orch, question, tree.scratch, timeout=max(timeout, 180))
+    yield {"type": "dedup", "raw": merged["raw"], "distinct": merged["distinct"],
+           "nodes": tree.count}
+
+    # --- synthesise from the deduped list ---
     yield {"type": "status", "text": f"Synthesising with {orch}…"}
-    briefs = "\n\n".join(
-        f"### Sub-question {s['id']} — {s['model']}\n{s['question']}\n\n{notes.get(s['id'], '(no answer)')}"
-        for s in subtasks
-    )
     try:
-        report = ask_qwen(f"User's question:\n{question}\n\nTeam briefs:\n\n{briefs}",
+        report = ask_qwen(f"User's question:\n{question}\n\nDistinct findings:\n\n{merged['text']}",
                           context=SYNTH_SYSTEM, model=orch, timeout=max(timeout, 240))
     except Exception as e:
-        report = f"Synthesis step failed ({e}). Raw briefs below.\n\n{briefs}"
+        report = f"Synthesis step failed ({e}). Findings below.\n\n{merged['text']}"
 
-    _research_finish(run_id, "done", report)
+    _research_finish(run_id, "done", report, merged["raw"], merged["distinct"])
     remember("assistant", report, working_dir=working_dir)
-    yield {"type": "done", "reply": report, "tasks": len(subtasks),
+    yield {"type": "done", "reply": report, "nodes": tree.count,
+           "raw": merged["raw"], "distinct": merged["distinct"],
            "seconds": round(time.time() - started, 1)}
 
 

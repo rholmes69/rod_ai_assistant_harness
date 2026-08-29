@@ -653,20 +653,36 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
   stopBtn.style.display = 'flex';
   let rawText = '';
   let buildLog = [];           // accumulated status/file lines for /build and /setup
-  let research = { status: '', plan: '', tasks: [] };
+  let research = { status: '', plan: '', tasks: [], dedup: null };
   let firstChunk = true;
   let stoppedByUser = false;
 
+  function researchTask(path) {
+    let t = research.tasks.find(x => x.path === path);
+    if (!t) { t = { path }; research.tasks.push(t); }
+    return t;
+  }
+
   function renderResearch() {
     const L = [];
-    if (research.status) L.push('› ' + research.status);
-    if (research.plan) L.push('', research.plan, '');
-    research.tasks.forEach(t => {
-      const m = t.state === 'done' ? '✓' : t.state === 'error' ? '✗' : '⧗';
+    if (research.plan) L.push(research.plan, '');
+    // sort by path so a spawned child (e.g. "2.1") sits under its parent ("2")
+    const sorted = research.tasks.slice().sort((a, b) =>
+      a.path.split('.').map(Number).join() > b.path.split('.').map(Number).join() ? 1 : -1);
+    sorted.forEach(t => {
+      const depth = (t.path.match(/\./g) || []).length;
+      const pad = '  '.repeat(depth);
+      const m = t.state === 'done' ? '✓' : t.state === 'error' ? '✗'
+        : t.state === 'split' ? '🔀' : '⧗';
       const s = t.ms ? '  (' + (t.ms / 1000).toFixed(1) + 's)' : '';
-      L.push(`${m} [${t.id}] ${t.model}${s}`);
-      L.push(`     ${t.question}`);
+      L.push(`${pad}${m} ${t.path}  ${t.model || ''}${s}`);
+      if (t.question) L.push(`${pad}   ${t.question}`);
     });
+    if (research.dedup) {
+      const d = research.dedup;
+      L.push('', `» ${d.nodes} agents · ${d.raw} findings → ${d.distinct} distinct`);
+    }
+    if (research.status) L.push('', '› ' + research.status);
     bubble.classList.remove('pending');
     bubble.innerHTML = '<pre class="code-block"><code>' + escapeHtml(L.join('\n')) + '</code></pre>';
     conversation.scrollTop = conversation.scrollHeight;
@@ -716,14 +732,23 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
     let buf = '';
 
     const handleEvent = (evt) => {
-      if (researchQuestion != null && ['status', 'plan', 'task'].includes(evt.type)) {
+      if (researchQuestion != null && ['status', 'plan', 'task', 'spawn', 'dedup'].includes(evt.type)) {
         if (evt.type === 'status') research.status = evt.text;
         else if (evt.type === 'plan') {
           research.plan = evt.text;
-          research.tasks = (evt.subtasks || []).map(s => ({ ...s, state: 'run', ms: 0 }));
-        } else {
-          const t = research.tasks.find(x => x.id === evt.id);
-          if (t) { t.state = evt.state; t.ms = evt.ms || 0; }
+          research.tasks = (evt.subtasks || []).map(s =>
+            ({ path: String(s.path ?? s.id), model: s.model, question: s.question, state: 'run', ms: 0 }));
+        } else if (evt.type === 'task') {
+          const t = researchTask(String(evt.path));
+          t.model = evt.model || t.model;
+          if (evt.question) t.question = evt.question;
+          t.state = evt.state; t.ms = evt.ms || t.ms || 0;
+        } else if (evt.type === 'spawn') {
+          const t = researchTask(String(evt.path));
+          t.state = 'split';
+        } else if (evt.type === 'dedup') {
+          research.status = '';
+          research.dedup = { raw: evt.raw, distinct: evt.distinct, nodes: evt.nodes };
         }
         renderResearch();
         return;
@@ -763,7 +788,8 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
           const stats = document.createElement('div');
           stats.className = 'bubble-stats';
           if (researchQuestion != null) {
-            stats.innerHTML = `<span>${evt.tasks} sub-task${evt.tasks === 1 ? '' : 's'} · ${evt.seconds}s</span>`;
+            const dd = evt.raw && evt.distinct ? ` · ${evt.raw}→${evt.distinct} findings` : '';
+            stats.innerHTML = `<span>${evt.nodes} agent${evt.nodes === 1 ? '' : 's'}${dd} · ${evt.seconds}s</span>`;
           } else {
             const n = (evt.created || []).length;
             stats.innerHTML = `<span>${n} file${n === 1 ? '' : 's'} written</span>`;
