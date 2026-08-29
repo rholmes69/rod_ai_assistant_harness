@@ -37,6 +37,19 @@ def _image_url(image_path):
     return f"/{image_path}" if image_path else None
 
 
+def _row_to_dict(r):
+    """memory_entries row tuple -> JSON-friendly dict. Column order matches
+    agent_memory._ROW_COLS: id, role, content, created_at, image_path, working_dir."""
+    return {
+        "id": r[0],
+        "role": r[1],
+        "content": r[2],
+        "created_at": r[3].isoformat(),
+        "image_url": _image_url(r[4]),
+        "working_dir": r[5] if len(r) > 5 else None,
+    }
+
+
 @app.route("/api/models")
 def api_models():
     try:
@@ -55,12 +68,7 @@ def api_models():
 def api_recents():
     try:
         rows = am.recall_prompts(limit=20)
-        recents = [
-            {"id": r[0], "role": r[1], "content": r[2], "created_at": r[3].isoformat(),
-             "image_url": _image_url(r[4])}
-            for r in rows
-        ]
-        return jsonify({"recents": recents})
+        return jsonify({"recents": [_row_to_dict(r) for r in rows]})
     except Exception as e:
         return jsonify({"error": str(e)}), 502
 
@@ -69,11 +77,7 @@ def api_recents():
 def api_turn(entry_id):
     try:
         rows = am.get_turn(entry_id)
-        turn = [
-            {"id": r[0], "role": r[1], "content": r[2], "created_at": r[3].isoformat(),
-             "image_url": _image_url(r[4])}
-            for r in rows
-        ]
+        turn = [_row_to_dict(r) for r in rows]
         if not turn or turn[0]["role"] != "user":
             return jsonify({"error": "no such prompt"}), 404
         return jsonify({"turn": turn})
@@ -136,19 +140,89 @@ def api_memory_files():
     return jsonify({"files": files})
 
 
+@app.route("/api/projects")
+def api_projects_list():
+    """Browse folders under PROJECTS_ROOT for the working-folder picker."""
+    try:
+        return jsonify(am.list_projects(request.args.get("path", "")))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
+@app.route("/api/projects", methods=["POST"])
+def api_projects_create():
+    """Create a new project folder + starter files. Body: {name, kind, path?}."""
+    data = request.get_json(force=True) or {}
+    name = (data.get("name") or "").strip()
+    kind = (data.get("kind") or "").strip().lower()
+    parent = data.get("path") or ""
+    if not name:
+        return jsonify({"error": "name is required"}), 400
+    if kind not in am.PROJECT_KINDS:
+        return jsonify({"error": f"kind must be one of {list(am.PROJECT_KINDS)}"}), 400
+    try:
+        return jsonify(am.create_project(name, kind, parent))
+    except (ValueError, FileExistsError) as e:
+        return jsonify({"error": str(e)}), 400
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
     data = request.get_json(force=True) or {}
     message = (data.get("message") or "").strip()
     model = data.get("model") or None
+    working_dir = data.get("working_dir") or None
     if not message:
         return jsonify({"error": "message is required"}), 400
 
     try:
-        reply = am.query_memory_system(message, model=model)
+        reply = am.query_memory_system(message, model=model, working_dir=working_dir)
         return jsonify({"reply": reply})
     except Exception as e:
         return jsonify({"error": str(e)}), 502
+
+
+@app.route("/api/build/stream", methods=["POST"])
+def api_build_stream():
+    """Scaffold a whole app from a spec into the working folder. Body:
+    {spec, model?, working_dir}. Streams status/file/done/error events."""
+    data = request.get_json(force=True) or {}
+    spec = (data.get("spec") or "").strip()
+    model = data.get("model") or None
+    working_dir = data.get("working_dir") or None
+    if not spec:
+        return jsonify({"error": "spec is required"}), 400
+
+    def generate():
+        try:
+            for event in am.build_app_stream(spec, working_dir, model=model):
+                yield json.dumps(event) + "\n"
+        except Exception as e:
+            yield json.dumps({"type": "error", "error": str(e)}) + "\n"
+
+    return Response(generate(), mimetype="application/x-ndjson")
+
+
+@app.route("/api/setup/stream", methods=["POST"])
+def api_setup_stream():
+    """Generate setup.bat + setup.sh in the working folder. Body:
+    {steps?, working_dir}. Bare (no steps) reuses the last /build's Next steps."""
+    data = request.get_json(force=True) or {}
+    steps = data.get("steps") or ""
+    working_dir = data.get("working_dir") or None
+
+    def generate():
+        try:
+            for event in am.generate_setup_stream(working_dir, steps):
+                yield json.dumps(event) + "\n"
+        except Exception as e:
+            yield json.dumps({"type": "error", "error": str(e)}) + "\n"
+
+    return Response(generate(), mimetype="application/x-ndjson")
 
 
 @app.route("/api/chat/stream", methods=["POST"])
@@ -158,13 +232,15 @@ def api_chat_stream():
     model = data.get("model") or None
     image_b64 = data.get("image_b64") or None
     image_path = data.get("image_path") or None
+    working_dir = data.get("working_dir") or None
     if not message:
         return jsonify({"error": "message is required"}), 400
 
     def generate():
         try:
             for event in am.query_memory_system_stream(
-                message, model=model, image_b64=image_b64, image_path=image_path
+                message, model=model, image_b64=image_b64, image_path=image_path,
+                working_dir=working_dir,
             ):
                 yield json.dumps(event) + "\n"
         except Exception as e:

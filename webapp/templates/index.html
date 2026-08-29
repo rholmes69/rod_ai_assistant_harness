@@ -131,6 +131,50 @@
     border-radius: 16px; padding: 6px 14px; font-size: 13px;
   }
 
+  /* Chip row above the composer (model backend, working folder) */
+  .chip-row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 14px;
+    padding: 5px 12px; font-size: 12.5px; cursor: pointer;
+    max-width: 260px; white-space: nowrap;
+  }
+  .chip:hover { border-color: var(--accent); }
+  .chip .chip-label { overflow: hidden; text-overflow: ellipsis; }
+  .chip.set { color: var(--accent); border-color: var(--accent); }
+  .recent-item .folder-tag { color: var(--accent); font-size: 11px; margin-right: 4px; }
+
+  /* Folder browser modal */
+  .fb-path {
+    font-family: Consolas, monospace; font-size: 12px; color: var(--text-dim);
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 6px 10px; margin-bottom: 10px; word-break: break-all;
+  }
+  .fb-list { border: 1px solid var(--border); border-radius: 8px; overflow: hidden; margin-bottom: 12px; }
+  .fb-row {
+    padding: 8px 12px; font-size: 13px; cursor: pointer;
+    border-bottom: 1px solid var(--border); display: flex; align-items: center; gap: 8px;
+  }
+  .fb-row:last-child { border-bottom: none; }
+  .fb-row:hover { background: var(--bubble-user); }
+  .fb-empty { padding: 10px 12px; font-size: 12.5px; color: var(--text-dim); }
+  .fb-form { display: flex; flex-direction: column; gap: 8px; margin-top: 6px; }
+  .fb-form-row { display: flex; gap: 8px; }
+  .fb-form input, .fb-form select {
+    background: var(--code-bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 10px; font-size: 13px; outline: none;
+  }
+  .fb-form input { flex: 1; }
+  .fb-btn {
+    background: var(--accent); color: #06101f; border: none; border-radius: 8px;
+    padding: 7px 14px; font-size: 13px; cursor: pointer; font-weight: 600;
+  }
+  .fb-btn.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--border); font-weight: 400; }
+  .fb-actions { display: flex; gap: 8px; justify-content: space-between; align-items: center; margin-bottom: 14px; }
+  .fb-msg { font-size: 12.5px; color: #ff6b6b; min-height: 16px; margin-bottom: 8px; }
+  .fb-divider { border-top: 1px solid var(--border); margin: 4px 0 12px 0; }
+
   .center-stage {
     flex: 1; display: flex; flex-direction: column;
     align-items: center; justify-content: center;
@@ -364,6 +408,11 @@
     <div class="conversation custom-scroll" id="conversation"></div>
 
     <div class="composer-wrap">
+      <div class="chip-row">
+        <button class="chip" id="folderChip" title="Working folder for this chat">
+          📁 <span class="chip-label" id="folderChipLabel">No folder</span>
+        </button>
+      </div>
       <div id="attachPreview" class="attach-preview" style="display:none;">
         <img id="attachPreviewImg" alt="attached image">
         <span id="attachPreviewLabel"></span>
@@ -377,7 +426,7 @@
         <button class="icon-btn send-btn" id="sendBtn" title="Send">➤</button>
         <button class="icon-btn stop-btn" id="stopBtn" title="Stop generating" style="display:none;">⏹</button>
       </div>
-      <div class="hint">Grounded in ./memory/*.md and agentmemory_db — running locally against {{ model }}.</div>
+      <div class="hint">Grounded in ./memory/*.md and agentmemory_db — running locally against {{ model }}. &nbsp;·&nbsp; <code>/build &lt;spec&gt;</code> scaffolds an app (with <code>setup.bat</code>/<code>setup.sh</code>); <code>/setup</code> regenerates them.</div>
     </div>
   </div>
 </div>
@@ -416,6 +465,41 @@
   </div>
 </div>
 
+<div class="modal-backdrop" id="folderBackdrop">
+  <div class="modal custom-scroll">
+    <h3>Working folder</h3>
+    <div class="fb-path" id="fbPath">…</div>
+    <div class="fb-actions">
+      <button class="fb-btn secondary" id="fbUp">⬆ Up</button>
+      <div>
+        <button class="fb-btn secondary" id="fbClear">Clear folder</button>
+        <button class="fb-btn" id="fbUse">Use this folder</button>
+      </div>
+    </div>
+    <div class="fb-list" id="fbList"></div>
+
+    <div class="fb-divider"></div>
+    <div class="settings-label">New project folder</div>
+    <div class="fb-msg" id="fbMsg"></div>
+    <div class="fb-form">
+      <div class="fb-form-row">
+        <input id="fbName" type="text" placeholder="folder name" autocomplete="off">
+        <select id="fbKind" title="Project type">
+          <option value="flask">Flask</option>
+          <option value="nodejs">Node.js</option>
+          <option value="python">Python</option>
+          <option value="c">C</option>
+        </select>
+      </div>
+      <div class="fb-form-row">
+        <button class="fb-btn" id="fbCreate">Create &amp; use</button>
+      </div>
+    </div>
+
+    <div class="modal-close"><button id="closeFolder">Close</button></div>
+  </div>
+</div>
+
 <script>
 const centerStage = document.getElementById('centerStage');
 const conversation = document.getElementById('conversation');
@@ -433,6 +517,7 @@ const attachRemoveBtn = document.getElementById('attachRemoveBtn');
 
 let visionModelName = null;   // populated by loadModels()
 let pendingAttachment = null; // { b64, path, url } once uploaded
+let workingDir = null;        // absolute path of the selected project folder, or null
 
 // --- minimal, dependency-free Markdown renderer for LLM replies ---
 function escapeHtml(s) {
@@ -560,12 +645,14 @@ function showConversation() {
 
 let activeAbortController = null;
 
-async function streamReply(promptText, bubble, attachment) {
+async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps) {
+  const commandMode = buildSpec != null || setupSteps != null;
   const composer = document.querySelector('.composer');
   composer.classList.add('busy');
   sendBtn.style.display = 'none';
   stopBtn.style.display = 'flex';
   let rawText = '';
+  let buildLog = [];           // accumulated status/file lines while buildSpec is set
   let firstChunk = true;
   let stoppedByUser = false;
 
@@ -579,16 +666,26 @@ async function streamReply(promptText, bubble, attachment) {
   activeAbortController = new AbortController();
 
   try {
-    const resp = await fetch('/api/chat/stream', {
+    let endpoint = '/api/chat/stream';
+    let payload = {
+      message: promptText,
+      model: effectiveModel,
+      image_b64: attachment ? attachment.b64 : null,
+      image_path: attachment ? attachment.path : null,
+      working_dir: workingDir,
+    };
+    if (buildSpec != null) {
+      endpoint = '/api/build/stream';
+      payload = { spec: buildSpec, model: effectiveModel, working_dir: workingDir };
+    } else if (setupSteps != null) {
+      endpoint = '/api/setup/stream';
+      payload = { steps: setupSteps, working_dir: workingDir };
+    }
+    const resp = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       signal: activeAbortController.signal,
-      body: JSON.stringify({
-        message: promptText,
-        model: effectiveModel,
-        image_b64: attachment ? attachment.b64 : null,
-        image_path: attachment ? attachment.path : null,
-      })
+      body: JSON.stringify(payload)
     });
     if (!resp.ok || !resp.body) {
       const data = await resp.json().catch(() => ({}));
@@ -600,7 +697,18 @@ async function streamReply(promptText, bubble, attachment) {
     let buf = '';
 
     const handleEvent = (evt) => {
-      if (evt.type === 'chunk') {
+      if (evt.type === 'status' || evt.type === 'file') {
+        bubble.classList.remove('pending');
+        if (evt.type === 'status') {
+          buildLog.push('› ' + evt.text);
+        } else {
+          buildLog.push((evt.status === 'created' ? '  ✓ ' : '  – ') + evt.path
+            + (evt.status === 'skipped' ? ' (exists, skipped)' : ''));
+        }
+        bubble.innerHTML = '<pre class="code-block"><code>'
+          + escapeHtml(buildLog.join('\n')) + '</code></pre>';
+        conversation.scrollTop = conversation.scrollHeight;
+      } else if (evt.type === 'chunk') {
         if (firstChunk) {
           bubble.classList.remove('pending');
           bubble.innerHTML = '';
@@ -613,12 +721,21 @@ async function streamReply(promptText, bubble, attachment) {
         rawText = evt.reply || rawText;
         bubble.classList.remove('pending');
         bubble.innerHTML = renderMarkdown(rawText);
-        const seconds = evt.total_duration ? (evt.total_duration / 1e9).toFixed(1) : '?';
-        const tokens = evt.eval_count != null ? evt.eval_count : '?';
-        const stats = document.createElement('div');
-        stats.className = 'bubble-stats';
-        stats.innerHTML = `<span>${seconds}s · ${tokens} tokens</span>`;
-        bubble.appendChild(stats);
+        if (evt.total_duration != null || evt.eval_count != null) {
+          const seconds = evt.total_duration ? (evt.total_duration / 1e9).toFixed(1) : '?';
+          const tokens = evt.eval_count != null ? evt.eval_count : '?';
+          const stats = document.createElement('div');
+          stats.className = 'bubble-stats';
+          stats.innerHTML = `<span>${seconds}s · ${tokens} tokens</span>`;
+          bubble.appendChild(stats);
+        } else if (commandMode) {
+          const stats = document.createElement('div');
+          stats.className = 'bubble-stats';
+          const n = (evt.created || []).length;
+          stats.innerHTML = `<span>${n} file${n === 1 ? '' : 's'} written</span>`;
+          bubble.appendChild(stats);
+          loadRecents();
+        }
         addBubbleActions(bubble, () => rawText);
       } else if (evt.type === 'error') {
         bubble.classList.remove('pending');
@@ -667,10 +784,22 @@ async function sendMessage() {
   pendingAttachment = null;
   attachPreview.style.display = 'none';
 
+  // "/build <spec>" scaffolds a whole app; "/setup [steps]" writes setup.bat + setup.sh.
+  const buildMatch = text.match(/^\/build\s+([\s\S]+)/i);
+  const buildSpec = buildMatch ? buildMatch[1].trim() : null;
+  const setupMatch = text.match(/^\/setup\b[ \t]*([\s\S]*)$/i);
+  const setupSteps = setupMatch ? setupMatch[1] : null;   // "" for a bare /setup
+
   showConversation();
   addBubble('user', text, false, attachment ? attachment.url : null);
+
+  if ((buildSpec || setupSteps !== null) && !workingDir) {
+    addBubble('assistant', 'Select or create a working folder first — click the 📁 chip below.');
+    return;
+  }
+
   const pending = addBubble('assistant', '', true);
-  await streamReply(text, pending, attachment);
+  await streamReply(text, pending, attachment, buildSpec, setupSteps);
 }
 
 // --- Voice input (Web Speech API, client-side only) ---
@@ -749,6 +878,10 @@ async function loadTurn(entryId) {
       const b = addBubble(t.role === 'user' ? 'user' : 'assistant', t.content, false, t.image_url);
       if (t.role === 'assistant') addBubbleActions(b, () => t.content);
     });
+    // Re-select the folder this chat was associated with (or clear it if none).
+    const td = data.turn.find(t => t.working_dir);
+    workingDir = td ? td.working_dir : null;
+    updateFolderChip();
   } catch (e) {
     conversation.innerHTML = '';
     addBubble('assistant', 'Error loading turn: ' + e);
@@ -765,8 +898,11 @@ function renderRecents(filterText) {
     .forEach(r => {
       const div = document.createElement('div');
       div.className = 'recent-item';
-      div.textContent = (r.image_url ? '🖼 ' : '') + r.content;
-      div.title = r.content;
+      const folderTag = r.working_dir
+        ? `<span class="folder-tag">📁 ${escapeHtml(r.working_dir.split(/[\\/]/).pop())}</span>`
+        : '';
+      div.innerHTML = folderTag + (r.image_url ? '🖼 ' : '') + escapeHtml(r.content);
+      div.title = (r.working_dir ? r.working_dir + '\n' : '') + r.content;
       div.addEventListener('click', () => loadTurn(r.id));
       recentsEl.appendChild(div);
     });
@@ -975,6 +1111,95 @@ document.getElementById('settingsBtn').addEventListener('click', () => {
 });
 document.getElementById('closeSettings').addEventListener('click', () => settingsBackdrop.classList.remove('active'));
 
+// --- Working folder picker ---------------------------------------------------
+const folderBackdrop = document.getElementById('folderBackdrop');
+const folderChip = document.getElementById('folderChip');
+const folderChipLabel = document.getElementById('folderChipLabel');
+const fbPath = document.getElementById('fbPath');
+const fbList = document.getElementById('fbList');
+const fbMsg = document.getElementById('fbMsg');
+let fbState = { rel: '', abs: '', parent: null };
+
+function updateFolderChip() {
+  if (workingDir) {
+    folderChipLabel.textContent = workingDir.split(/[\\/]/).pop();
+    folderChip.classList.add('set');
+    folderChip.title = 'Working folder: ' + workingDir;
+  } else {
+    folderChipLabel.textContent = 'No folder';
+    folderChip.classList.remove('set');
+    folderChip.title = 'Working folder for this chat';
+  }
+}
+
+async function fbLoad(rel) {
+  fbMsg.textContent = '';
+  fbList.innerHTML = '<div class="fb-empty">Loading…</div>';
+  try {
+    const resp = await fetch('/api/projects?path=' + encodeURIComponent(rel || ''));
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    fbState = { rel: data.rel, abs: data.abs, parent: data.parent };
+    fbPath.textContent = data.abs;
+    document.getElementById('fbUp').style.visibility = (data.parent === null) ? 'hidden' : 'visible';
+    fbList.innerHTML = '';
+    if (!data.dirs.length) {
+      fbList.innerHTML = '<div class="fb-empty">No subfolders here.</div>';
+    } else {
+      data.dirs.forEach(name => {
+        const row = document.createElement('div');
+        row.className = 'fb-row';
+        row.innerHTML = '📁 ' + escapeHtml(name);
+        row.addEventListener('click', () => fbLoad(data.rel ? data.rel + '/' + name : name));
+        fbList.appendChild(row);
+      });
+    }
+  } catch (e) {
+    fbList.innerHTML = '<div class="fb-empty">Failed: ' + escapeHtml(String(e)) + '</div>';
+  }
+}
+
+folderChip.addEventListener('click', () => {
+  folderBackdrop.classList.add('active');
+  fbLoad(workingDir ? '' : fbState.rel);
+});
+document.getElementById('closeFolder').addEventListener('click', () => folderBackdrop.classList.remove('active'));
+document.getElementById('fbUp').addEventListener('click', () => {
+  if (fbState.parent !== null) fbLoad(fbState.parent);
+});
+document.getElementById('fbUse').addEventListener('click', () => {
+  workingDir = fbState.abs;
+  updateFolderChip();
+  folderBackdrop.classList.remove('active');
+});
+document.getElementById('fbClear').addEventListener('click', () => {
+  workingDir = null;
+  updateFolderChip();
+  folderBackdrop.classList.remove('active');
+});
+document.getElementById('fbCreate').addEventListener('click', async () => {
+  const name = document.getElementById('fbName').value.trim();
+  const kind = document.getElementById('fbKind').value;
+  fbMsg.textContent = '';
+  if (!name) { fbMsg.textContent = 'Enter a folder name.'; return; }
+  try {
+    const resp = await fetch('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, kind, path: fbState.rel })
+    });
+    const data = await resp.json();
+    if (data.error) throw new Error(data.error);
+    workingDir = data.abs;
+    updateFolderChip();
+    document.getElementById('fbName').value = '';
+    folderBackdrop.classList.remove('active');
+  } catch (e) {
+    fbMsg.textContent = String(e).replace(/^Error:\s*/, '');
+  }
+});
+
+updateFolderChip();
 loadRecents();
 loadModels();
 </script>
