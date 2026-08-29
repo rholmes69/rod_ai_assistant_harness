@@ -225,6 +225,27 @@ def api_setup_stream():
     return Response(generate(), mimetype="application/x-ndjson")
 
 
+@app.route("/api/research/stream", methods=["POST"])
+def api_research_stream():
+    """Multi-agent research: decompose -> per-subtask model -> synthesise.
+    Body: {question, model?, working_dir?}. Streams status/plan/task/done/error."""
+    data = request.get_json(force=True) or {}
+    question = (data.get("question") or "").strip()
+    model = data.get("model") or None
+    working_dir = data.get("working_dir") or None
+    if not question:
+        return jsonify({"error": "question is required"}), 400
+
+    def generate():
+        try:
+            for event in am.research_stream(question, working_dir=working_dir, model=model):
+                yield json.dumps(event) + "\n"
+        except Exception as e:
+            yield json.dumps({"type": "error", "error": str(e)}) + "\n"
+
+    return Response(generate(), mimetype="application/x-ndjson")
+
+
 @app.route("/api/chat/stream", methods=["POST"])
 def api_chat_stream():
     data = request.get_json(force=True) or {}

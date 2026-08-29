@@ -14,6 +14,9 @@ import json
 import os
 import re
 import shlex
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
 from pathlib import Path
 
 import psycopg2
@@ -42,6 +45,16 @@ OPENROUTER_MODELS = [
 ]
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "180"))
+
+# /research orchestration. The orchestrator (decompose + synthesize) should be a
+# capable model; subagents are chosen per-subtask by the orchestrator.
+RESEARCH_ORCHESTRATOR_MODEL = os.getenv(
+    "RESEARCH_ORCHESTRATOR_MODEL",
+    "openrouter/openai/gpt-oss-120b" if OPENROUTER_API_KEY else "gpt-oss:120b-cloud",
+)
+RESEARCH_MAX_SUBTASKS = int(os.getenv("RESEARCH_MAX_SUBTASKS", "5"))
+RESEARCH_SUBTASK_TIMEOUT = int(os.getenv("RESEARCH_SUBTASK_TIMEOUT", "200"))
+RESEARCH_MAX_PARALLEL = int(os.getenv("RESEARCH_MAX_PARALLEL", "4"))
 DATABASE_URL = os.getenv("DATABASE_URL")
 MEMORY_DIR = Path(__file__).parent / "memory"
 IMAGES_DIR = Path(__file__).parent / "webapp" / "images"
@@ -344,6 +357,34 @@ def ensure_schema():
         )
         cur.execute("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS image_path TEXT")
         cur.execute("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS working_dir TEXT")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_runs (
+                id SERIAL PRIMARY KEY,
+                question TEXT NOT NULL,
+                orchestrator_model TEXT,
+                plan TEXT,
+                report TEXT,
+                status TEXT NOT NULL DEFAULT 'running',
+                working_dir TEXT,
+                created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+            )
+            """
+        )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS research_tasks (
+                id SERIAL PRIMARY KEY,
+                run_id INTEGER NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+                seq INTEGER NOT NULL,
+                question TEXT NOT NULL,
+                model TEXT NOT NULL,
+                note TEXT,
+                status TEXT NOT NULL DEFAULT 'running',
+                ms INTEGER
+            )
+            """
+        )
         conn.commit()
 
 
@@ -1005,6 +1046,25 @@ def _extract_json_object(text: str) -> dict:
     raise ValueError(f"unterminated JSON in model response ({len(text)} chars) -- likely truncated")
 
 
+def _chat_json(model_name: str, system: str, user: str, timeout: int) -> dict:
+    """One-shot chat constrained to return a JSON object. Handles both the
+    Ollama (format:'json') and OpenRouter (response_format) request shapes."""
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
+    if is_openrouter_model(model_name):
+        raw = _openrouter_chat(messages, model_name, timeout,
+                               response_format={"type": "json_object"})
+    else:
+        resp = requests.post(
+            f"{_host_for_model(model_name)}/api/chat",
+            json={"model": model_name, "messages": messages, "stream": False,
+                  "format": "json", "options": {"num_ctx": 8192}},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        raw = resp.json()["message"]["content"]
+    return _extract_json_object(raw)
+
+
 def _require_build_dir(working_dir: str | None) -> Path:
     if not working_dir:
         raise ValueError("no working folder selected -- pick or create one first (the folder chip)")
@@ -1112,23 +1172,7 @@ def build_app_stream(spec: str, working_dir: str | None, model: str | None = Non
     yield {"type": "status", "text": f"Designing project with {model_name}…"}
 
     try:
-        messages = [
-            {"role": "system", "content": BUILD_SYSTEM_PROMPT},
-            {"role": "user", "content": spec},
-        ]
-        if is_openrouter_model(model_name):
-            raw = _openrouter_chat(messages, model_name, timeout,
-                                   response_format={"type": "json_object"})
-        else:
-            resp = requests.post(
-                f"{_host_for_model(model_name)}/api/chat",
-                json={"model": model_name, "messages": messages, "stream": False,
-                      "format": "json", "options": {"num_ctx": 8192}},
-                timeout=timeout,
-            )
-            resp.raise_for_status()
-            raw = resp.json()["message"]["content"]
-        manifest = _extract_json_object(raw)
+        manifest = _chat_json(model_name, BUILD_SYSTEM_PROMPT, spec, timeout)
     except Exception as e:
         msg = f"Generation failed: {e}"
         remember("assistant", msg, working_dir=working_dir)
@@ -1222,6 +1266,214 @@ def build_app_stream(spec: str, working_dir: str | None, model: str | None = Non
     (base / SCAFFOLD_MANIFEST).unlink(missing_ok=True)  # folder is a real project now
     remember("assistant", report, working_dir=working_dir)
     yield {"type": "done", "reply": report, "created": created, "skipped": skipped}
+
+
+# --- /research : multi-agent decompose -> per-subtask model -> synthesise ---
+
+_MODEL_HINTS = {
+    "qwen2.5:3b-instruct": "fast, small — quick lookups, extraction, short factual answers",
+    "qwen2.5:7b-instruct": "balanced — synthesis, comparison, general writing",
+    "qwen2.5-coder:7b": "code, APIs, libraries, configuration",
+    "qwen3-vl:8b": "images, screenshots, diagrams",
+    "llama3.1:8b": "general instruct model",
+    "gpt-oss:120b-cloud": "strong reasoning (Ollama cloud, free tier)",
+    "openrouter/openai/gpt-oss-120b": "strong reasoning and planning, fast and cheap",
+    "openrouter/z-ai/glm-5.2": "deep step-by-step reasoning (slow)",
+    "openrouter/moonshotai/kimi-k3": "hardest analysis, long context (expensive)",
+    "openrouter/moonshotai/kimi-k2.5": "capable general model, economical",
+    "openrouter/qwen/qwen3-vl-235b-a22b-instruct": "large multimodal — images, documents, charts",
+}
+
+DECOMPOSE_SYSTEM = """You are a research lead. Break the user's question into 2 to {max}
+focused, self-contained sub-questions that together fully cover it, with minimal
+overlap. Assign each the single best model from the list.
+
+Available models (name — strength):
+{menu}
+
+Respond with ONLY a JSON object:
+{{
+  "plan": "<1-2 sentences on the overall approach>",
+  "subtasks": [
+    {{"question": "<self-contained sub-question; no pronouns pointing back at the main question>",
+      "model": "<exact model name from the list>",
+      "why": "<short reason>"}}
+  ]
+}}
+Model choice guidance:
+- Local models (no 'openrouter/' prefix, no '-cloud') run ONE AT A TIME. openrouter/*
+  and *-cloud models run in parallel. So if you create 3+ independent sub-questions,
+  put most of them on different openrouter/* models so they run concurrently — only
+  keep one or two on a local model.
+- Match the model to the work: coder model for code/library questions, a multimodal
+  model only when an image or document is involved, a reasoning/'deep' model for
+  genuinely hard analysis, a fast local model for simple lookups.
+- Do not send every sub-question to the same model."""
+
+SUBAGENT_SYSTEM = """You are a research specialist. Answer ONLY the question below,
+thoroughly and concretely. Format as a short brief: several '- ' bullet key
+findings, then a final '- Caveats:' bullet for anything uncertain or unknown. Be
+specific — names, numbers, mechanisms. If you do not know, say so; do not guess."""
+
+SYNTH_SYSTEM = """You are a research lead writing the final answer from your team's
+briefs. Produce a cohesive report that directly answers the user's question:
+integrate the findings, call out where the briefs agree, disagree, or leave
+gaps, and end with a short '## Bottom line'. Use markdown headings and bullets.
+Do not merely concatenate the briefs and do not invent facts they lack."""
+
+
+def _available_models() -> list[str]:
+    try:
+        names = [m["name"] for m in list_models_detailed()]
+    except Exception:
+        names = []
+    for m in (RESEARCH_ORCHESTRATOR_MODEL, OLLAMA_MODEL):
+        if m and m not in names:
+            names.append(m)
+    return names
+
+
+def _research_model_menu(available: list[str]) -> str:
+    return "\n".join(f"- {n} — {_MODEL_HINTS.get(n, 'general model')}" for n in available)
+
+
+def _backend_of(model: str) -> str:
+    if is_openrouter_model(model):
+        return "openrouter"
+    if is_cloud_model(model):
+        return "ollama_cloud"
+    return "ollama_local"
+
+
+def _pick_model(picked: str | None, available: list[str], fallback: str) -> str:
+    if picked in available:
+        return picked
+    for a in available:                       # tolerate a slug given without the prefix
+        if picked and (a.endswith(picked) or a.split("/")[-1] == picked):
+            return a
+    return fallback
+
+
+def _research_start(question, model, working_dir):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO research_runs (question, orchestrator_model, working_dir) "
+                    "VALUES (%s, %s, %s) RETURNING id", (question, model, working_dir))
+        rid = cur.fetchone()[0]
+        conn.commit()
+        return rid
+
+
+def _research_save_plan(run_id, plan):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE research_runs SET plan = %s WHERE id = %s", (plan, run_id))
+        conn.commit()
+
+
+def _research_add_task(run_id, seq, question, model):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO research_tasks (run_id, seq, question, model) "
+                    "VALUES (%s, %s, %s, %s)", (run_id, seq, question, model))
+        conn.commit()
+
+
+def _research_update_task(run_id, seq, note, status, ms):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE research_tasks SET note = %s, status = %s, ms = %s "
+                    "WHERE run_id = %s AND seq = %s", (note, status, ms, run_id, seq))
+        conn.commit()
+
+
+def _research_finish(run_id, status, report):
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("UPDATE research_runs SET status = %s, report = %s WHERE id = %s",
+                    (status, report, run_id))
+        conn.commit()
+
+
+def research_stream(question: str, working_dir: str | None = None,
+                    model: str | None = None, timeout: int = RESEARCH_SUBTASK_TIMEOUT):
+    """Multi-agent research. A capable orchestrator decomposes the question,
+    per-subtask models answer (cloud/OpenRouter in parallel, local models
+    serialised through a lock), then the orchestrator synthesises one report.
+    Yields status / plan / task / done / error events; logs to agentmemory_db."""
+    ensure_schema()
+    started = time.time()
+    orch = model or RESEARCH_ORCHESTRATOR_MODEL
+    available = _available_models()
+    remember("user", f"/research {question}", working_dir=working_dir)
+    run_id = _research_start(question, orch, working_dir)
+    yield {"type": "status", "text": f"Planning with {orch}…"}
+
+    try:
+        sys_prompt = DECOMPOSE_SYSTEM.format(max=RESEARCH_MAX_SUBTASKS,
+                                             menu=_research_model_menu(available))
+        plan = _chat_json(orch, sys_prompt, question, timeout=max(timeout, 120))
+        raw = (plan.get("subtasks") or [])[:RESEARCH_MAX_SUBTASKS]
+        if not raw:
+            raise ValueError("planner returned no subtasks")
+    except Exception as e:
+        msg = f"Planning failed: {e}"
+        _research_finish(run_id, "error", msg)
+        remember("assistant", msg, working_dir=working_dir)
+        yield {"type": "error", "error": msg}
+        return
+
+    subtasks, notes = [], {}
+    for i, st in enumerate(raw, 1):
+        q = (st.get("question") or "").strip()
+        if not q:
+            continue
+        picked = _pick_model(st.get("model"), available, orch)
+        subtasks.append({"id": i, "question": q, "model": picked})
+        _research_add_task(run_id, i, q, picked)
+    _research_save_plan(run_id, plan.get("plan", ""))
+    yield {"type": "plan", "text": plan.get("plan", ""),
+           "subtasks": [{"id": s["id"], "model": s["model"], "question": s["question"]}
+                        for s in subtasks]}
+
+    local_lock = Lock()
+
+    def run_one(s):
+        t0 = time.time()
+        try:
+            if _backend_of(s["model"]) == "ollama_local":
+                with local_lock:
+                    note = ask_qwen(s["question"], context=SUBAGENT_SYSTEM,
+                                    model=s["model"], timeout=timeout)
+            else:
+                note = ask_qwen(s["question"], context=SUBAGENT_SYSTEM,
+                                model=s["model"], timeout=timeout)
+            return s, note, None, int((time.time() - t0) * 1000)
+        except Exception as e:
+            return s, None, str(e), int((time.time() - t0) * 1000)
+
+    with ThreadPoolExecutor(max_workers=min(RESEARCH_MAX_PARALLEL, len(subtasks) or 1)) as ex:
+        for fut in as_completed([ex.submit(run_one, s) for s in subtasks]):
+            s, note, err, ms = fut.result()
+            if err:
+                notes[s["id"]] = f"(could not be answered: {err})"
+                _research_update_task(run_id, s["id"], notes[s["id"]], "error", ms)
+                yield {"type": "task", "id": s["id"], "model": s["model"], "state": "error", "ms": ms}
+            else:
+                notes[s["id"]] = note
+                _research_update_task(run_id, s["id"], note, "done", ms)
+                yield {"type": "task", "id": s["id"], "model": s["model"], "state": "done", "ms": ms}
+
+    yield {"type": "status", "text": f"Synthesising with {orch}…"}
+    briefs = "\n\n".join(
+        f"### Sub-question {s['id']} — {s['model']}\n{s['question']}\n\n{notes.get(s['id'], '(no answer)')}"
+        for s in subtasks
+    )
+    try:
+        report = ask_qwen(f"User's question:\n{question}\n\nTeam briefs:\n\n{briefs}",
+                          context=SYNTH_SYSTEM, model=orch, timeout=max(timeout, 240))
+    except Exception as e:
+        report = f"Synthesis step failed ({e}). Raw briefs below.\n\n{briefs}"
+
+    _research_finish(run_id, "done", report)
+    remember("assistant", report, working_dir=working_dir)
+    yield {"type": "done", "reply": report, "tasks": len(subtasks),
+           "seconds": round(time.time() - started, 1)}
 
 
 if __name__ == "__main__":

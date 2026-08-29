@@ -426,7 +426,7 @@
         <button class="icon-btn send-btn" id="sendBtn" title="Send">➤</button>
         <button class="icon-btn stop-btn" id="stopBtn" title="Stop generating" style="display:none;">⏹</button>
       </div>
-      <div class="hint">Grounded in ./memory/*.md and agentmemory_db — running locally against {{ model }}. &nbsp;·&nbsp; <code>/build &lt;spec&gt;</code> scaffolds an app (with <code>setup.bat</code>/<code>setup.sh</code>); <code>/setup</code> regenerates them.</div>
+      <div class="hint">Grounded in ./memory/*.md and agentmemory_db. &nbsp;·&nbsp; <code>/build &lt;spec&gt;</code> scaffolds an app · <code>/setup</code> regenerates setup scripts · <code>/research &lt;question&gt;</code> runs the multi-agent orchestrator</div>
     </div>
   </div>
 </div>
@@ -645,16 +645,32 @@ function showConversation() {
 
 let activeAbortController = null;
 
-async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps) {
-  const commandMode = buildSpec != null || setupSteps != null;
+async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps, researchQuestion) {
+  const commandMode = buildSpec != null || setupSteps != null || researchQuestion != null;
   const composer = document.querySelector('.composer');
   composer.classList.add('busy');
   sendBtn.style.display = 'none';
   stopBtn.style.display = 'flex';
   let rawText = '';
-  let buildLog = [];           // accumulated status/file lines while buildSpec is set
+  let buildLog = [];           // accumulated status/file lines for /build and /setup
+  let research = { status: '', plan: '', tasks: [] };
   let firstChunk = true;
   let stoppedByUser = false;
+
+  function renderResearch() {
+    const L = [];
+    if (research.status) L.push('› ' + research.status);
+    if (research.plan) L.push('', research.plan, '');
+    research.tasks.forEach(t => {
+      const m = t.state === 'done' ? '✓' : t.state === 'error' ? '✗' : '⧗';
+      const s = t.ms ? '  (' + (t.ms / 1000).toFixed(1) + 's)' : '';
+      L.push(`${m} [${t.id}] ${t.model}${s}`);
+      L.push(`     ${t.question}`);
+    });
+    bubble.classList.remove('pending');
+    bubble.innerHTML = '<pre class="code-block"><code>' + escapeHtml(L.join('\n')) + '</code></pre>';
+    conversation.scrollTop = conversation.scrollHeight;
+  }
 
   // If an image is attached and the currently selected model has no vision
   // capability, route just this request to a vision-capable model instead.
@@ -680,6 +696,9 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
     } else if (setupSteps != null) {
       endpoint = '/api/setup/stream';
       payload = { steps: setupSteps, working_dir: workingDir };
+    } else if (researchQuestion != null) {
+      endpoint = '/api/research/stream';
+      payload = { question: researchQuestion, model: effectiveModel, working_dir: workingDir };
     }
     const resp = await fetch(endpoint, {
       method: 'POST',
@@ -697,6 +716,18 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
     let buf = '';
 
     const handleEvent = (evt) => {
+      if (researchQuestion != null && ['status', 'plan', 'task'].includes(evt.type)) {
+        if (evt.type === 'status') research.status = evt.text;
+        else if (evt.type === 'plan') {
+          research.plan = evt.text;
+          research.tasks = (evt.subtasks || []).map(s => ({ ...s, state: 'run', ms: 0 }));
+        } else {
+          const t = research.tasks.find(x => x.id === evt.id);
+          if (t) { t.state = evt.state; t.ms = evt.ms || 0; }
+        }
+        renderResearch();
+        return;
+      }
       if (evt.type === 'status' || evt.type === 'file') {
         bubble.classList.remove('pending');
         if (evt.type === 'status') {
@@ -731,8 +762,12 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
         } else if (commandMode) {
           const stats = document.createElement('div');
           stats.className = 'bubble-stats';
-          const n = (evt.created || []).length;
-          stats.innerHTML = `<span>${n} file${n === 1 ? '' : 's'} written</span>`;
+          if (researchQuestion != null) {
+            stats.innerHTML = `<span>${evt.tasks} sub-task${evt.tasks === 1 ? '' : 's'} · ${evt.seconds}s</span>`;
+          } else {
+            const n = (evt.created || []).length;
+            stats.innerHTML = `<span>${n} file${n === 1 ? '' : 's'} written</span>`;
+          }
           bubble.appendChild(stats);
           loadRecents();
         }
@@ -784,11 +819,14 @@ async function sendMessage() {
   pendingAttachment = null;
   attachPreview.style.display = 'none';
 
-  // "/build <spec>" scaffolds a whole app; "/setup [steps]" writes setup.bat + setup.sh.
+  // "/build <spec>" scaffolds an app; "/setup [steps]" writes setup scripts;
+  // "/research <question>" runs the multi-agent research orchestrator.
   const buildMatch = text.match(/^\/build\s+([\s\S]+)/i);
   const buildSpec = buildMatch ? buildMatch[1].trim() : null;
   const setupMatch = text.match(/^\/setup\b[ \t]*([\s\S]*)$/i);
   const setupSteps = setupMatch ? setupMatch[1] : null;   // "" for a bare /setup
+  const researchMatch = text.match(/^\/research\s+([\s\S]+)/i);
+  const researchQuestion = researchMatch ? researchMatch[1].trim() : null;
 
   showConversation();
   addBubble('user', text, false, attachment ? attachment.url : null);
@@ -799,7 +837,7 @@ async function sendMessage() {
   }
 
   const pending = addBubble('assistant', '', true);
-  await streamReply(text, pending, attachment, buildSpec, setupSteps);
+  await streamReply(text, pending, attachment, buildSpec, setupSteps, researchQuestion);
 }
 
 // --- Voice input (Web Speech API, client-side only) ---
