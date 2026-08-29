@@ -777,12 +777,13 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
         rawText = evt.reply || rawText;
         bubble.classList.remove('pending');
         bubble.innerHTML = renderMarkdown(rawText);
-        if (evt.total_duration != null || evt.eval_count != null) {
+        if (evt.total_duration != null || evt.eval_count != null || evt.model) {
           const seconds = evt.total_duration ? (evt.total_duration / 1e9).toFixed(1) : '?';
           const tokens = evt.eval_count != null ? evt.eval_count : '?';
+          const who = evt.model || effectiveModel || '';
           const stats = document.createElement('div');
           stats.className = 'bubble-stats';
-          stats.innerHTML = `<span>${seconds}s · ${tokens} tokens</span>`;
+          stats.innerHTML = `<span>${escapeHtml(who)} · ${seconds}s · ${tokens} tokens</span>`;
           bubble.appendChild(stats);
         } else if (commandMode) {
           const stats = document.createElement('div');
@@ -940,7 +941,15 @@ async function loadTurn(entryId) {
     }
     data.turn.forEach(t => {
       const b = addBubble(t.role === 'user' ? 'user' : 'assistant', t.content, false, t.image_url);
-      if (t.role === 'assistant') addBubbleActions(b, () => t.content);
+      if (t.role === 'assistant') {
+        if (t.model) {
+          const stats = document.createElement('div');
+          stats.className = 'bubble-stats';
+          stats.innerHTML = `<span>${escapeHtml(t.model)}</span>`;
+          b.appendChild(stats);
+        }
+        addBubbleActions(b, () => t.content);
+      }
     });
     // Re-select the folder this chat was associated with (or clear it if none).
     const td = data.turn.find(t => t.working_dir);

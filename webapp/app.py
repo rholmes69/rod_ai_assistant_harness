@@ -39,7 +39,8 @@ def _image_url(image_path):
 
 def _row_to_dict(r):
     """memory_entries row tuple -> JSON-friendly dict. Column order matches
-    agent_memory._ROW_COLS: id, role, content, created_at, image_path, working_dir."""
+    agent_memory._ROW_COLS: id, role, content, created_at, image_path,
+    working_dir, model."""
     return {
         "id": r[0],
         "role": r[1],
@@ -47,6 +48,7 @@ def _row_to_dict(r):
         "created_at": r[3].isoformat(),
         "image_url": _image_url(r[4]),
         "working_dir": r[5] if len(r) > 5 else None,
+        "model": r[6] if len(r) > 6 else None,
     }
 
 

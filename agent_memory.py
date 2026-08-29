@@ -374,6 +374,7 @@ def ensure_schema():
         )
         cur.execute("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS image_path TEXT")
         cur.execute("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS working_dir TEXT")
+        cur.execute("ALTER TABLE memory_entries ADD COLUMN IF NOT EXISTS model TEXT")
         cur.execute(
             """
             CREATE TABLE IF NOT EXISTS research_runs (
@@ -412,18 +413,19 @@ def ensure_schema():
 
 
 # Every SELECT that feeds a row tuple to callers uses this column order, so the
-# positional indices ([0]=id .. [5]=working_dir) stay consistent everywhere.
-_ROW_COLS = "id, role, content, created_at, image_path, working_dir"
+# positional indices ([0]=id .. [5]=working_dir, [6]=model) stay consistent everywhere.
+_ROW_COLS = "id, role, content, created_at, image_path, working_dir, model"
 
 
 def remember(role: str, content: str, image_path: str | None = None,
-             working_dir: str | None = None) -> int:
-    """Logs one exchange turn (role: 'user' or 'assistant') and returns its id."""
+             working_dir: str | None = None, model: str | None = None) -> int:
+    """Logs one exchange turn (role: 'user' or 'assistant') and returns its id.
+    `model` is the model that produced an assistant turn."""
     with get_connection() as conn, conn.cursor() as cur:
         cur.execute(
-            "INSERT INTO memory_entries (role, content, image_path, working_dir) "
-            "VALUES (%s, %s, %s, %s) RETURNING id",
-            (role, content, image_path, working_dir),
+            "INSERT INTO memory_entries (role, content, image_path, working_dir, model) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (role, content, image_path, working_dir, model),
         )
         entry_id = cur.fetchone()[0]
         conn.commit()
@@ -635,13 +637,26 @@ def _pristine_scaffold_files(base: Path) -> set[str]:
 
 # --- conversation plumbing --------------------------------------------------
 
-def _build_context_and_history(history_limit: int = 10, working_dir: str | None = None):
+def _identity_note(model: str | None) -> str:
+    name = model or OLLAMA_MODEL
+    kind = ("OpenRouter" if is_openrouter_model(name)
+            else "Ollama Cloud" if is_cloud_model(name) else "a local Ollama model")
+    return (
+        f"\n\n--- runtime identity ---\nYou are being served as \"{name}\" ({kind}) "
+        f"through the ROD.AI harness. You are NOT Claude, GPT, Gemini, or any hosted "
+        f"assistant. If asked which model you are or what processed this prompt, "
+        f"answer exactly: {name}."
+    )
+
+
+def _build_context_and_history(history_limit: int = 10, working_dir: str | None = None,
+                               model: str | None = None):
     """Shared setup for both query_memory_system() and its streaming twin:
     ensures the schema exists, builds the system context, and recalls prior
-    turns as chat history. If `working_dir` is set, it's named in the context
-    so the model knows which project folder the conversation is about."""
+    turns as chat history. Names the working folder and the current model so the
+    assistant can answer questions about its own context accurately."""
     ensure_schema()
-    context = ARCHITECTURE_NOTE + "\n\n" + load_markdown_memory()
+    context = ARCHITECTURE_NOTE + "\n\n" + load_markdown_memory() + _identity_note(model)
     if working_dir:
         context += (
             f"\n\n--- working folder ---\nThis conversation's project working "
@@ -661,10 +676,10 @@ def query_memory_system(user_prompt: str, history_limit: int = 10, model: str | 
                          timeout: int = OLLAMA_TIMEOUT, working_dir: str | None = None) -> str:
     """End-to-end: load file memory as context, recall prior turns from
     agentmemory_db, ask Qwen, then log this turn for future recall."""
-    context, history = _build_context_and_history(history_limit, working_dir)
+    context, history = _build_context_and_history(history_limit, working_dir, model)
     remember("user", user_prompt, working_dir=working_dir)
     answer = ask_qwen(user_prompt, context=context, history=history, model=model, timeout=timeout)
-    remember("assistant", answer, working_dir=working_dir)
+    remember("assistant", answer, working_dir=working_dir, model=model or OLLAMA_MODEL)
     return answer
 
 
@@ -675,15 +690,17 @@ def query_memory_system_stream(user_prompt: str, history_limit: int = 10, model:
     dicts as ask_qwen_stream(); logs the user turn immediately (with
     image_path if an image was attached) and the assistant turn once the
     "done" event arrives with the full text."""
-    context, history = _build_context_and_history(history_limit, working_dir)
+    context, history = _build_context_and_history(history_limit, working_dir, model)
     remember("user", user_prompt, image_path=image_path, working_dir=working_dir)
+    used_model = model or OLLAMA_MODEL
     reply_logged = False
     try:
         for event in ask_qwen_stream(user_prompt, context=context, history=history,
                                       model=model, timeout=timeout, image_b64=image_b64):
             if event["type"] == "done":
-                remember("assistant", event["reply"], working_dir=working_dir)
+                remember("assistant", event["reply"], working_dir=working_dir, model=used_model)
                 reply_logged = True
+                event.setdefault("model", used_model)
             yield event
     finally:
         # If the stream was cut short (client hit Stop / disconnected) before
@@ -692,7 +709,7 @@ def query_memory_system_stream(user_prompt: str, history_limit: int = 10, model:
         # reply, so an unpaired user row would incorrectly latch onto
         # whatever unrelated message comes next. Log a placeholder instead.
         if not reply_logged:
-            remember("assistant", "[interrupted]", working_dir=working_dir)
+            remember("assistant", "[interrupted]", working_dir=working_dir, model=used_model)
 
 
 # --- setup.bat / setup.sh generation ---------------------------------------
@@ -1287,7 +1304,7 @@ def build_app_stream(spec: str, working_dir: str | None, model: str | None = Non
                       f"**`bash {setup_files[1]}`** — DB credentials and paths are baked in."]
     report = "\n".join(lines)
     (base / SCAFFOLD_MANIFEST).unlink(missing_ok=True)  # folder is a real project now
-    remember("assistant", report, working_dir=working_dir)
+    remember("assistant", report, working_dir=working_dir, model=model_name)
     yield {"type": "done", "reply": report, "created": created, "skipped": skipped}
 
 
@@ -1626,7 +1643,7 @@ def research_stream(question: str, working_dir: str | None = None,
         report = f"Synthesis step failed ({e}). Findings below.\n\n{merged['text']}"
 
     _research_finish(run_id, "done", report, merged["raw"], merged["distinct"])
-    remember("assistant", report, working_dir=working_dir)
+    remember("assistant", report, working_dir=working_dir, model=orch)
     yield {"type": "done", "reply": report, "nodes": tree.count,
            "raw": merged["raw"], "distinct": merged["distinct"],
            "seconds": round(time.time() - started, 1)}
