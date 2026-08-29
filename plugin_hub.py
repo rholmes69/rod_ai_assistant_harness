@@ -30,9 +30,69 @@ the harness.
 
 import importlib.util
 import json
+import re
 import sys
 import traceback
 from pathlib import Path
+
+_PLUGIN_BUILD_SYSTEM = """You write plugins for the ROD.AI harness. The user
+describes what the plugin should do. Respond with ONLY a single JSON object -- no
+prose, no markdown fences:
+
+{
+  "name": "<short snake_case identifier, e.g. weather>",
+  "description": "<one line, shown in Settings>",
+  "code": "<the COMPLETE contents of plugins/<name>.py>"
+}
+
+The code is one self-contained Python file. It MUST define, at module level:
+    NAME = "<name>"                       # exactly the name above
+    DESCRIPTION = "<the description>"
+    def register(hub): ...
+
+Inside register(hub) use only these hook points:
+
+  @hub.command("/x", help="...")          # a slash command
+  def handler(spec, ctx):                 # `spec` is the text after "/x"
+      yield {"type": "status", "text": "..."}     # optional progress lines
+      yield {"type": "done", "reply": "<markdown>"}   # REQUIRED final event
+      # or  yield {"type": "error", "error": "..."}
+      # handler MUST be a generator (use `yield`, never `return a value`).
+
+  @hub.context_provider
+  def note(model, working_dir):           # -> str injected into chat context, or None
+      ...
+
+  @hub.on("chat.done" | "build.done" | "research.finish")
+  def listener(payload): ...              # payload is a dict; keep it quick
+
+  hub.add_nav_item("Label", "/plugin/<name>/<path>")
+  @hub.page("<name>", "<path>")
+  def page(args): return "<!doctype html>..."   # args = query-string dict
+
+  hub.register_model_adapter("<prefix>/", adapter)   # adapter: list_models(), chat(messages, model, timeout)
+
+`ctx` (command handlers only): ctx.ask(prompt, system="...", model=None, timeout=180)
+-> str from the current model; ctx.ask_stream(...); ctx.db() -> a live psycopg2
+connection (call .cursor(), commit, and close it yourself); ctx.emit(event, payload);
+ctx.model; ctx.working_dir.
+
+Rules:
+- Standard library, `requests`, and `psycopg2` are importable. Anything else must
+  be imported lazily inside the function that needs it, wrapped in try/except
+  ImportError that yields a "done" event explaining `pip install <pkg>`.
+- Do NO network / file / DB work at import time or in register(). Only inside
+  handlers, providers and listeners.
+- Read secrets with os.getenv(...). At the top of the file do:
+      from dotenv import load_dotenv; load_dotenv()
+  and document each env var it reads in the module docstring.
+- Never hardcode credentials. Never read or write outside the plugin's own
+  directory except through ctx.db().
+- If a table is needed, create it with `CREATE TABLE IF NOT EXISTS` on first use.
+- Every command handler must yield exactly one terminal event ("done" or "error").
+- Keep it minimal and correct. No TODOs, no stub bodies, no "...".
+"""
+
 
 
 class _Ctx:
@@ -67,6 +127,7 @@ class PluginHub:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.config_path = self.dir / "config.json"
         self._reset()
+        self._register_builtins()
 
     # ---- registries -----------------------------------------------------
     def _reset(self):
@@ -132,6 +193,8 @@ class PluginHub:
             except Exception:
                 entry["error"] = traceback.format_exc(limit=3)
                 self._current = None
+
+        self._register_builtins()
 
     def _import(self, name, path):
         mod_name = f"rodai_plugin_{name}"
@@ -228,6 +291,95 @@ class PluginHub:
         if not fn:
             return None
         return fn(args)
+
+    # ---- built-in commands --------------------------------------------
+    def _register_builtins(self):
+        self.commands["/plugin"] = {
+            "handler": self._cmd_plugin,
+            "help": "build a new plugin from a description (or `/plugin list`)",
+            "plugin": None,
+        }
+
+    def _cmd_plugin(self, spec, ctx):
+        spec = (spec or "").strip()
+        if not spec or spec.lower() in ("help", "?"):
+            yield {"type": "done", "reply": (
+                "**/plugin** — generate a harness plugin from a description.\n\n"
+                "- `/plugin a `/weather <city>` command using the free Open-Meteo API`\n"
+                "- `/plugin list` — show installed plugins\n\n"
+                "The file lands in `plugins/<name>.py`, is enabled, and loads immediately. "
+                "Review it before trusting it — plugins run with full process access.")}
+            return
+
+        if spec.lower() == "list":
+            lines = ["**Installed plugins:**"]
+            for r in self.summary():
+                flag = "🟢" if r["ok"] else ("🔴" if r["enabled"] else "⚪")
+                cmds = " ".join(r["commands"])
+                lines.append(f"- {flag} `{r['name']}` — {r['description'] or '—'}"
+                             + (f"  ({cmds})" if cmds else ""))
+            lines.append("\n🟢 loaded · 🔴 enabled but failed · ⚪ disabled")
+            yield {"type": "done", "reply": "\n".join(lines)}
+            return
+
+        import agent_memory as am
+        model = ctx.model or am.OLLAMA_MODEL
+        yield {"type": "status", "text": f"Designing plugin with {model}…"}
+        try:
+            obj = am._chat_json(model, _PLUGIN_BUILD_SYSTEM, spec, 300, kind="plugin.build")
+        except Exception as e:
+            yield {"type": "error", "error": f"generation failed: {e}"}
+            return
+
+        name = (obj.get("name") or "").strip().lower()
+        code = obj.get("code") or ""
+        description = (obj.get("description") or "").strip()
+        if not re.match(r"^[a-z][a-z0-9_]{1,39}$", name):
+            yield {"type": "error", "error": f"model returned an invalid plugin name: {name!r}"}
+            return
+        if "def register" not in code:
+            yield {"type": "error", "error": "generated code has no register(hub) function"}
+            return
+        if not re.search(r"""^NAME\s*=\s*['"]%s['"]""" % re.escape(name), code, re.M):
+            code = f'NAME = "{name}"\n' + code
+        if not re.search(r"^DESCRIPTION\s*=", code, re.M):
+            code = re.sub(r'(^NAME\s*=.*\n)', r'\1DESCRIPTION = %r\n' % description,
+                          code, count=1, flags=re.M)
+
+        path = self.dir / f"{name}.py"
+        existed = path.exists()
+        yield {"type": "status", "text": f"Writing plugins/{name}.py and loading…"}
+        path.write_text(code, encoding="utf-8")
+
+        cfg = self._load_config()
+        cfg["enabled"] = sorted(set(cfg.get("enabled", [])) | {name})
+        self._save_config(cfg)
+        self.load()
+
+        entry = self.loaded.get(name, {})
+        if entry.get("error"):
+            cfg = self._load_config()
+            cfg["enabled"] = [x for x in cfg.get("enabled", []) if x != name]
+            self._save_config(cfg)
+            self.load()
+            yield {"type": "error", "error": (
+                f"`plugins/{name}.py` was written but failed to load — now disabled. "
+                f"Fix the file and re-enable it in Settings.\n\n```\n{entry['error']}\n```")}
+            return
+
+        cmds = [p for p, e in self.commands.items() if e["plugin"] == name]
+        navs = [n["url"] for n in self.nav_items if n["plugin"] == name]
+        lines = [f"**Plugin `{name}` {'updated' if existed else 'created'} and enabled.**", ""]
+        if description:
+            lines += [description, ""]
+        lines.append(f"Written to `plugins/{name}.py`.")
+        if cmds:
+            lines.append("Commands: " + ", ".join(f"`{c}`" for c in cmds))
+        if navs:
+            lines.append("Pages: " + ", ".join(f"`{u}`" for u in navs))
+        lines += ["", "_Review the file before trusting it — plugins run with full process "
+                  "access. Reload the page so new commands become clickable._"]
+        yield {"type": "done", "reply": "\n".join(lines)}
 
     # ---- management (used by the settings UI) --------------------------
     def summary(self) -> list[dict]:

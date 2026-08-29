@@ -15,6 +15,14 @@ Enable it from **Settings → Plugins** in the web UI, or add its `NAME` to the
 url-fetched plugins are recorded under `"sources"` and their files are deleted
 when you remove them.
 
+## Generating one from a prompt
+
+`/plugin <describe what it should do>` in the chat has the selected model write a
+whole `plugins/<name>.py` against the API below, then writes it, enables it, and
+loads it. `/plugin list` shows what's installed. New commands become clickable
+after a page reload. Always read the generated file — plugins run with full
+process access.
+
 ## Hook points (`hub.`)
 
 | Call | Effect |
