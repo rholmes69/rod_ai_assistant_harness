@@ -3,3 +3,4 @@ __pycache__/
 *.pyc
 webapp/images/
 .claude/settings.local.json
+plugins/config.json

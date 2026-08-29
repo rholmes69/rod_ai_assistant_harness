@@ -210,6 +210,78 @@ def api_chat():
         return jsonify({"error": str(e)}), 502
 
 
+# --- plugins ---------------------------------------------------------------
+
+@app.route("/api/plugins")
+def api_plugins():
+    return jsonify({
+        "plugins": am.HUB.summary(),
+        "commands": [{"prefix": p, "help": e["help"], "plugin": e["plugin"]}
+                     for p, e in am.HUB.commands.items()],
+        "nav_items": am.HUB.nav_items,
+    })
+
+
+@app.route("/api/plugins/reload", methods=["POST"])
+def api_plugins_reload():
+    am.HUB.load()
+    return jsonify({"plugins": am.HUB.summary()})
+
+
+@app.route("/api/plugins/add", methods=["POST"])
+def api_plugins_add():
+    url = ((request.get_json(force=True) or {}).get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "url is required"}), 400
+    try:
+        name = am.HUB.add_from_url(url)
+        return jsonify({"name": name, "plugins": am.HUB.summary()})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/plugins/<name>", methods=["POST"])
+def api_plugin_toggle(name):
+    data = request.get_json(force=True) or {}
+    try:
+        if data.get("remove"):
+            am.HUB.remove(name)
+        else:
+            am.HUB.set_enabled(name, bool(data.get("enabled")))
+        return jsonify({"plugins": am.HUB.summary()})
+    except Exception as e:
+        return jsonify({"error": str(e)}), 400
+
+
+@app.route("/api/command/stream", methods=["POST"])
+def api_command_stream():
+    """Run a plugin-registered slash command. Body: {command, spec, model?, working_dir?}."""
+    data = request.get_json(force=True) or {}
+    command = (data.get("command") or "").strip()
+    if not command.startswith("/"):
+        command = "/" + command
+    spec = data.get("spec") or ""
+    model = data.get("model") or None
+    working_dir = data.get("working_dir") or None
+
+    def generate():
+        try:
+            for event in am.HUB.run_command(command, spec, model=model, working_dir=working_dir):
+                yield json.dumps(event) + "\n"
+        except Exception as e:
+            yield json.dumps({"type": "error", "error": str(e)}) + "\n"
+
+    return Response(generate(), mimetype="application/x-ndjson")
+
+
+@app.route("/plugin/<slug>/<path:sub>")
+def plugin_page(slug, sub):
+    html = am.HUB.render_page(slug, sub, request.args.to_dict())
+    if html is None:
+        return "plugin page not found", 404
+    return Response(html, mimetype="text/html")
+
+
 @app.route("/api/build/stream", methods=["POST"])
 def api_build_stream():
     """Scaffold a whole app from a spec into the working folder. Body:

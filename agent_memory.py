@@ -23,7 +23,14 @@ import psycopg2
 import requests
 from dotenv import load_dotenv
 
+from plugin_hub import PluginHub
+
 load_dotenv()
+
+# Plugin layer. Plugins live in ./plugins/*.py and hook into slash commands,
+# system context, lifecycle events, model adapters, and UI panels. Loaded at
+# the bottom of this module (after everything it might use is defined).
+HUB = PluginHub(Path(__file__).parent / "plugins")
 
 OLLAMA_HOST = os.getenv("OLLAMA_HOST", "http://localhost:11434")
 # Optional second Ollama instance for ":cloud" models. The primary host runs the
@@ -268,6 +275,16 @@ def ask_qwen(prompt: str, context: str = "", history: list | None = None,
     exchanges, not just the file-based memory. `kind` tags the request_log row.
     """
     name = model or OLLAMA_MODEL
+    _adapter = HUB.adapter_for(name)
+    if _adapter is not None:
+        t0 = time.time()
+        try:
+            out = _adapter.chat(_openrouter_messages(context, history, prompt), name, timeout)
+            _log_call(name, kind, (time.time() - t0) * 1000)
+            return out
+        except Exception as e:
+            _log_call(name, kind, (time.time() - t0) * 1000, ok=False, error=e)
+            raise
     if is_openrouter_model(name):
         return _openrouter_chat(_openrouter_messages(context, history, prompt), name, timeout, kind=kind)
 
@@ -308,6 +325,16 @@ def ask_qwen_stream(prompt: str, context: str = "", history: list | None = None,
     vision-capable model in that case — plain Qwen has no vision capability.
     """
     name = model or OLLAMA_MODEL
+    _adapter = HUB.adapter_for(name)
+    if _adapter is not None and hasattr(_adapter, "stream"):
+        t0 = time.time()
+        try:
+            for ev in _adapter.stream(_openrouter_messages(context, history, prompt, image_b64),
+                                      name, timeout):
+                yield ev
+        finally:
+            _log_call(name, kind, (time.time() - t0) * 1000)
+        return
     if is_openrouter_model(name):
         yield from _openrouter_stream(
             _openrouter_messages(context, history, prompt, image_b64), name, timeout, kind=kind)
@@ -406,6 +433,7 @@ def list_models_detailed() -> list[dict]:
             if re.search(r"-vl|vision|gpt-4o|gemini|claude-3|-v\b", slug, re.I):
                 caps.append("vision")
             out.append({"name": f"openrouter/{slug}", "capabilities": caps})
+    out.extend(HUB.adapter_models())
     return out
 
 
@@ -753,7 +781,8 @@ def _build_context_and_history(history_limit: int = 10, working_dir: str | None 
     turns as chat history. Names the working folder and the current model so the
     assistant can answer questions about its own context accurately."""
     ensure_schema()
-    context = ARCHITECTURE_NOTE + "\n\n" + load_markdown_memory() + _identity_note(model)
+    context = (ARCHITECTURE_NOTE + "\n\n" + load_markdown_memory() + _identity_note(model)
+               + HUB.context_note(model, working_dir))
     if working_dir:
         context += (
             f"\n\n--- working folder ---\nThis conversation's project working "
@@ -799,6 +828,9 @@ def query_memory_system_stream(user_prompt: str, history_limit: int = 10, model:
                 remember("assistant", event["reply"], working_dir=working_dir, model=used_model)
                 reply_logged = True
                 event.setdefault("model", used_model)
+                HUB.emit("chat.done", {"model": used_model, "prompt": user_prompt,
+                                       "reply": event["reply"], "working_dir": working_dir,
+                                       "tokens": event.get("eval_count")})
             yield event
     finally:
         # If the stream was cut short (client hit Stop / disconnected) before
@@ -1411,6 +1443,8 @@ def build_app_stream(spec: str, working_dir: str | None, model: str | None = Non
     report = "\n".join(lines)
     (base / SCAFFOLD_MANIFEST).unlink(missing_ok=True)  # folder is a real project now
     remember("assistant", report, working_dir=working_dir, model=model_name)
+    HUB.emit("build.done", {"model": model_name, "spec": spec, "app_name": app_name,
+                            "base": str(base), "created": created})
     yield {"type": "done", "reply": report, "created": created, "skipped": skipped}
 
 
@@ -1504,6 +1538,8 @@ def _research_model_menu(available: list[str]) -> str:
 
 
 def _backend_of(model: str) -> str:
+    if HUB.adapter_for(model) is not None:
+        return "plugin"
     if is_openrouter_model(model):
         return "openrouter"
     if is_cloud_model(model):
@@ -1750,6 +1786,8 @@ def research_stream(question: str, working_dir: str | None = None,
 
     _research_finish(run_id, "done", report, merged["raw"], merged["distinct"])
     remember("assistant", report, working_dir=working_dir, model=orch)
+    HUB.emit("research.finish", {"question": question, "report": report,
+                                 "nodes": tree.count, "run_id": run_id})
     yield {"type": "done", "reply": report, "nodes": tree.count,
            "raw": merged["raw"], "distinct": merged["distinct"],
            "seconds": round(time.time() - started, 1)}
@@ -1817,6 +1855,13 @@ def budget_status() -> dict:
         "over": bool(budget) and spent >= budget,
         "near": bool(budget) and spent >= 0.8 * budget,
     }
+
+
+# Load plugins now that every name they might reference is defined.
+try:
+    HUB.load()
+except Exception:  # a plugin blowing up must never stop the harness importing
+    pass
 
 
 if __name__ == "__main__":

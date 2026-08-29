@@ -138,6 +138,7 @@
     border-radius: 10px; padding: 8px 12px; margin-bottom: 8px;
     border: 1px solid;
   }
+  .budget-banner[hidden] { display: none; }
   .budget-banner.near { color: #e6b455; border-color: rgba(230,180,85,.45); background: rgba(230,180,85,.08); }
   .budget-banner.over { color: #ff6b6b; border-color: rgba(255,107,107,.5); background: rgba(255,107,107,.10); }
 
@@ -373,6 +374,37 @@
   }
 
   .settings-section { margin-bottom: 20px; }
+  .plugin-list { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+  .plugin-row {
+    display: flex; align-items: flex-start; gap: 10px;
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px;
+  }
+  .plugin-row .body { flex: 1; min-width: 0; }
+  .plugin-row .pname { font-weight: 600; font-size: 13px; }
+  .plugin-row .pdesc { font-size: 12px; color: var(--text-dim); margin-top: 2px; }
+  .plugin-row .pmeta { font-size: 11px; color: var(--text-dim); margin-top: 3px; font-family: Consolas, monospace; }
+  .plugin-row .perr { font-size: 11px; color: #ff6b6b; white-space: pre-wrap; margin-top: 3px; font-family: Consolas, monospace; }
+  .plugin-row .rm { background: transparent; border: none; color: var(--text-dim); cursor: pointer; font-size: 12px; }
+  .plugin-row .rm:hover { color: #ff6b6b; }
+  .switch { position: relative; width: 34px; height: 19px; flex-shrink: 0; cursor: pointer; }
+  .switch input { display: none; }
+  .switch span { position: absolute; inset: 0; background: var(--border); border-radius: 999px; transition: .15s; }
+  .switch span::before { content: ''; position: absolute; width: 15px; height: 15px; left: 2px; top: 2px; background: #fff; border-radius: 50%; transition: .15s; }
+  .switch input:checked + span { background: var(--accent); }
+  .switch input:checked + span::before { transform: translateX(15px); }
+  .plugin-add { display: flex; gap: 6px; }
+  .plugin-add input {
+    flex: 1; background: var(--code-bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 10px; font-size: 12.5px; outline: none;
+  }
+  .plugin-add button {
+    background: var(--accent); color: #06101f; border: none; border-radius: 8px;
+    padding: 6px 12px; font-size: 12.5px; cursor: pointer; font-weight: 600;
+  }
+  .plugin-add button.secondary { background: var(--panel); color: var(--text); border: 1px solid var(--border); font-weight: 400; }
+  .plugin-msg { font-size: 12px; color: #ff6b6b; min-height: 15px; margin-top: 6px; }
+  .plugin-note { font-size: 11.5px; color: var(--text-dim); margin-top: 8px; line-height: 1.5; }
+  .plugin-note code { font-family: Consolas, monospace; }
   .settings-label {
     font-size: 12px; text-transform: uppercase; letter-spacing: .04em;
     color: var(--text-dim); margin-bottom: 8px;
@@ -471,6 +503,18 @@
         <label><input type="radio" name="bganim" value="matrix"> Matrix</label>
         <label><input type="radio" name="bganim" value="starwars"> Star Wars</label>
       </div>
+    </div>
+
+    <div class="settings-section">
+      <div class="settings-label">Plugins</div>
+      <div id="pluginList" class="plugin-list">Loading…</div>
+      <div class="plugin-add">
+        <input id="pluginUrl" type="text" placeholder="https://…/my_plugin.py" autocomplete="off">
+        <button id="pluginAddBtn">Add</button>
+        <button id="pluginReloadBtn" class="secondary">Reload</button>
+      </div>
+      <div id="pluginMsg" class="plugin-msg"></div>
+      <div class="plugin-note">Plugins run with full access to the harness. Only add code you trust. Files live in <code>./plugins/</code>.</div>
     </div>
 
     <div class="modal-close"><button id="closeSettings">Close</button></div>
@@ -657,8 +701,8 @@ function showConversation() {
 
 let activeAbortController = null;
 
-async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps, researchQuestion) {
-  const commandMode = buildSpec != null || setupSteps != null || researchQuestion != null;
+async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps, researchQuestion, pluginCmd) {
+  const commandMode = buildSpec != null || setupSteps != null || researchQuestion != null || pluginCmd != null;
   const composer = document.querySelector('.composer');
   composer.classList.add('busy');
   sendBtn.style.display = 'none';
@@ -727,6 +771,9 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
     } else if (researchQuestion != null) {
       endpoint = '/api/research/stream';
       payload = { question: researchQuestion, model: effectiveModel, working_dir: workingDir };
+    } else if (pluginCmd != null) {
+      endpoint = '/api/command/stream';
+      payload = { command: pluginCmd.command, spec: pluginCmd.spec, model: effectiveModel, working_dir: workingDir };
     }
     const resp = await fetch(endpoint, {
       method: 'POST',
@@ -803,6 +850,8 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
           if (researchQuestion != null) {
             const dd = evt.raw && evt.distinct ? ` · ${evt.raw}→${evt.distinct} findings` : '';
             stats.innerHTML = `<span>${evt.nodes} agent${evt.nodes === 1 ? '' : 's'}${dd} · ${evt.seconds}s</span>`;
+          } else if (pluginCmd != null) {
+            stats.innerHTML = `<span>${escapeHtml(pluginCmd.command)}</span>`;
           } else {
             const n = (evt.created || []).length;
             stats.innerHTML = `<span>${n} file${n === 1 ? '' : 's'} written</span>`;
@@ -868,6 +917,14 @@ async function sendMessage() {
   const researchMatch = text.match(/^\/research\s+([\s\S]+)/i);
   const researchQuestion = researchMatch ? researchMatch[1].trim() : null;
 
+  // Any other "/word ..." that a loaded plugin registered.
+  let pluginCmd = null;
+  const cmdMatch = text.match(/^(\/[a-z][a-z0-9_-]*)\b[ \t]*([\s\S]*)$/i);
+  if (!buildSpec && setupSteps == null && researchQuestion == null && cmdMatch
+      && pluginCommands.has(cmdMatch[1].toLowerCase())) {
+    pluginCmd = { command: cmdMatch[1].toLowerCase(), spec: cmdMatch[2].trim() };
+  }
+
   showConversation();
   addBubble('user', text, false, attachment ? attachment.url : null);
 
@@ -877,7 +934,7 @@ async function sendMessage() {
   }
 
   const pending = addBubble('assistant', '', true);
-  await streamReply(text, pending, attachment, buildSpec, setupSteps, researchQuestion);
+  await streamReply(text, pending, attachment, buildSpec, setupSteps, researchQuestion, pluginCmd);
 }
 
 // --- Voice input (Web Speech API, client-side only) ---
@@ -1311,10 +1368,88 @@ async function checkBudget() {
   } catch (e) { /* non-fatal */ }
 }
 
+// --- plugins ---
+let pluginCommands = new Set();
+
+function renderPlugins(list) {
+  const box = document.getElementById('pluginList');
+  if (!list || !list.length) { box.innerHTML = '<div class="plugin-note">No plugins in ./plugins/ yet.</div>'; return; }
+  box.innerHTML = list.map(p => `
+    <div class="plugin-row">
+      <label class="switch" title="${p.enabled ? 'enabled' : 'disabled'}">
+        <input type="checkbox" data-plugin="${escapeHtml(p.name)}" ${p.enabled ? 'checked' : ''}>
+        <span></span>
+      </label>
+      <div class="body">
+        <div class="pname">${escapeHtml(p.name)}${p.ok ? '' : (p.enabled ? ' <span style="color:#ff6b6b">· error</span>' : '')}</div>
+        ${p.description ? `<div class="pdesc">${escapeHtml(p.description)}</div>` : ''}
+        <div class="pmeta">${p.source === 'local' ? 'local file' : 'from url'}${p.commands && p.commands.length ? ' · ' + p.commands.join(' ') : ''}</div>
+        ${p.error ? `<div class="perr">${escapeHtml(p.error)}</div>` : ''}
+      </div>
+      ${p.source !== 'local' ? `<button class="rm" data-remove="${escapeHtml(p.name)}" title="remove">✕</button>` : ''}
+    </div>`).join('');
+  box.querySelectorAll('input[data-plugin]').forEach(cb => cb.addEventListener('change', async () => {
+    await fetch('/api/plugins/' + encodeURIComponent(cb.dataset.plugin), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: cb.checked })
+    });
+    loadPlugins();
+  }));
+  box.querySelectorAll('button[data-remove]').forEach(b => b.addEventListener('click', async () => {
+    if (!confirm('Remove plugin "' + b.dataset.remove + '"?')) return;
+    await fetch('/api/plugins/' + encodeURIComponent(b.dataset.remove), {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ remove: true })
+    });
+    loadPlugins();
+  }));
+}
+
+function renderPluginNav(items) {
+  document.querySelectorAll('.nav-item.plugin-nav').forEach(e => e.remove());
+  const anchor = document.querySelector('a.nav-item[href="/stats"]');
+  (items || []).forEach(it => {
+    const a = document.createElement('a');
+    a.className = 'nav-item plugin-nav';
+    a.href = it.url; a.target = '_blank'; a.textContent = '🔌 ' + it.label;
+    anchor.parentNode.insertBefore(a, anchor.nextSibling);
+  });
+}
+
+async function loadPlugins() {
+  try {
+    const d = await (await fetch('/api/plugins', { cache: 'no-store' })).json();
+    pluginCommands = new Set((d.commands || []).map(c => c.prefix.toLowerCase()));
+    renderPlugins(d.plugins);
+    renderPluginNav(d.nav_items);
+    // reflect plugin commands in the hint bar
+    const extra = (d.commands || []).map(c => `<code>${escapeHtml(c.prefix)}</code>`).join(' ');
+    const hint = document.querySelector('.hint');
+    if (extra && hint && !hint.dataset.plugins) { hint.insertAdjacentHTML('beforeend', ' &nbsp;·&nbsp; ' + extra); hint.dataset.plugins = '1'; }
+  } catch (e) { /* non-fatal */ }
+}
+
+document.getElementById('pluginAddBtn').addEventListener('click', async () => {
+  const url = document.getElementById('pluginUrl').value.trim();
+  const msg = document.getElementById('pluginMsg');
+  msg.textContent = '';
+  if (!url) { msg.textContent = 'Enter a URL.'; return; }
+  const r = await (await fetch('/api/plugins/add', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ url })
+  })).json();
+  if (r.error) { msg.textContent = r.error; return; }
+  document.getElementById('pluginUrl').value = '';
+  loadPlugins();
+});
+document.getElementById('pluginReloadBtn').addEventListener('click', async () => {
+  await fetch('/api/plugins/reload', { method: 'POST' });
+  loadPlugins();
+});
+
 updateFolderChip();
 loadRecents();
 loadModels();
 checkBudget();
+loadPlugins();
 </script>
 </body>
 </html>
