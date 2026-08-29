@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ROD.AI · Usage</title>
+<style>
+  :root {
+    --bg: #0b0f19; --panel: #141a29; --panel-2: #10151f; --border: #232b3d;
+    --text: #e7eaf0; --dim: #8b93a7; --accent: #6ea8ff; --violet: #9b6eff;
+    --good: #5ac57a; --warn: #e6b455; --bad: #ff6b6b;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#f5f6fa; --panel:#fff; --panel-2:#eef0f5; --border:#d8dde6;
+            --text:#1a1f2b; --dim:#667085; --accent:#2f6fed; --violet:#7a4fe0; }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: 'Segoe UI', system-ui, -apple-system, sans-serif; font-size: 14px;
+  }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 32px 24px 64px; }
+  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; margin-bottom: 4px; }
+  h1 { font-size: 22px; font-weight: 600; margin: 0; }
+  h1 a { color: var(--dim); text-decoration: none; font-weight: 400; font-size: 15px; }
+  .range { margin-left: auto; }
+  .range select {
+    background: var(--panel); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 5px 10px; font-size: 13px;
+  }
+  .sub { color: var(--dim); margin: 2px 0 24px; }
+
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 10px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .card .k { color: var(--dim); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .card .v { font-size: 22px; font-weight: 600; margin-top: 4px; font-variant-numeric: tabular-nums; }
+
+  .banner { border-radius: 10px; padding: 12px 16px; margin: 6px 0 22px; font-size: 13.5px; border: 1px solid; }
+  .banner.ok   { border-color: color-mix(in srgb, var(--good) 40%, var(--border)); color: var(--good); }
+  .banner.near { border-color: color-mix(in srgb, var(--warn) 45%, var(--border)); color: var(--warn); }
+  .banner.over { border-color: color-mix(in srgb, var(--bad) 50%, var(--border)); color: var(--bad); }
+
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); margin: 30px 0 10px; }
+  .tablewrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 9px 14px; text-align: right; white-space: nowrap; }
+  th:first-child, td:first-child { text-align: left; }
+  th { color: var(--dim); font-weight: 500; background: var(--panel-2); border-bottom: 1px solid var(--border); }
+  tbody tr { border-bottom: 1px solid var(--border); }
+  tbody tr:last-child { border-bottom: none; }
+  tbody tr:hover { background: var(--panel); }
+  td { font-variant-numeric: tabular-nums; }
+  .mono { font-family: Consolas, ui-monospace, monospace; }
+  .pill { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--dim); }
+  .b-openrouter { color: var(--violet); border-color: color-mix(in srgb, var(--violet) 40%, transparent); }
+  .b-ollama_cloud { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 40%, transparent); }
+  .err { color: var(--bad); }
+  .muted { color: var(--dim); }
+  .empty { color: var(--dim); padding: 40px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Model usage <a href="/">&larr; back to chat</a></h1>
+    <span class="range">
+      <select id="days">
+        <option value="1">last 24h</option>
+        <option value="7">last 7 days</option>
+        <option value="30" selected>last 30 days</option>
+        <option value="365">last year</option>
+      </select>
+    </span>
+  </header>
+  <p class="sub" id="sub">Every model call is logged to <span class="mono">request_log</span>.</p>
+
+  <div id="banner"></div>
+  <div class="cards" id="cards"></div>
+
+  <h2>By model</h2>
+  <div class="tablewrap"><table id="byModel"><thead><tr>
+    <th>Model</th><th>Calls</th><th>Avg tok/s</th><th>Avg latency</th>
+    <th>In tokens</th><th>Out tokens</th><th>Cost</th><th>Errors</th>
+  </tr></thead><tbody></tbody></table></div>
+
+  <h2>By kind</h2>
+  <div class="tablewrap"><table id="byKind"><thead><tr>
+    <th>Kind</th><th>Calls</th><th>Cost</th>
+  </tr></thead><tbody></tbody></table></div>
+
+  <h2>Recent calls</h2>
+  <div class="tablewrap"><table id="recent"><thead><tr>
+    <th>Time</th><th>Model</th><th>Kind</th><th>Out tokens</th><th>Latency</th><th>tok/s</th><th>Cost</th>
+  </tr></thead><tbody></tbody></table></div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+const fmtCost = c => c == null ? '—' : (c === 0 ? '$0' : '$' + Number(c).toFixed(c < 0.01 ? 5 : c < 1 ? 4 : 2));
+const fmtMs = m => m == null ? '—' : (m >= 1000 ? (m / 1000).toFixed(1) + 's' : Math.round(m) + 'ms');
+const fmtN = n => n == null ? '—' : Number(n).toLocaleString();
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+async function load() {
+  const days = $('#days').value;
+  let d;
+  try { d = await (await fetch('/api/stats?days=' + days, { cache: 'no-store' })).json(); }
+  catch (e) { $('#cards').innerHTML = '<div class="empty">Failed to load stats.</div>'; return; }
+  if (d.error) { $('#cards').innerHTML = '<div class="empty">' + esc(d.error) + '</div>'; return; }
+
+  const t = d.totals;
+  $('#cards').innerHTML = [
+    ['Calls', fmtN(t.calls)],
+    ['OpenRouter cost', fmtCost(t.cost)],
+    ['Output tokens', fmtN(t.out_tokens)],
+    ['Input tokens', fmtN(t.in_tokens)],
+    ['Errors', (t.errors || 0) + (t.errors ? ' ⚠' : '')],
+  ].map(([k, v]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+
+  const b = d.budget;
+  if (b && b.budget) {
+    const cls = b.over ? 'over' : b.near ? 'near' : 'ok';
+    const msg = b.over
+      ? `Over the monthly OpenRouter budget: ${fmtCost(b.spent)} of ${fmtCost(b.budget)} (${b.pct}%).`
+      : `This month's OpenRouter spend: ${fmtCost(b.spent)} of ${fmtCost(b.budget)} budget (${b.pct}%).`;
+    $('#banner').innerHTML = `<div class="banner ${cls}">${msg}</div>`;
+  } else {
+    $('#banner').innerHTML = `<div class="banner ok muted">No monthly budget set — put OPENROUTER_MONTHLY_BUDGET in .env to get a warning banner. This month so far: ${fmtCost(b ? b.spent : 0)}.</div>`;
+  }
+
+  const backendPill = bk => bk === 'ollama_local' ? '' : `<span class="pill b-${bk}">${bk.replace('ollama_', '')}</span>`;
+  $('#byModel tbody').innerHTML = d.by_model.length ? d.by_model.map(r => `<tr>
+    <td class="mono">${esc(r.model)} ${backendPill(r.backend)}</td>
+    <td>${fmtN(r.calls)}</td><td>${r.avg_tok_s ?? '—'}</td><td>${fmtMs(r.avg_ms)}</td>
+    <td>${fmtN(r.in_tokens)}</td><td>${fmtN(r.out_tokens)}</td>
+    <td>${fmtCost(r.cost)}</td><td class="${r.errors ? 'err' : 'muted'}">${r.errors || 0}</td>
+  </tr>`).join('') : '<tr><td colspan="8" class="empty">No calls in this window.</td></tr>';
+
+  $('#byKind tbody').innerHTML = d.by_kind.map(r => `<tr>
+    <td class="mono">${esc(r.kind)}</td><td>${fmtN(r.calls)}</td><td>${fmtCost(r.cost)}</td>
+  </tr>`).join('') || '<tr><td colspan="3" class="empty">—</td></tr>';
+
+  $('#recent tbody').innerHTML = d.recent.map(r => `<tr>
+    <td class="muted">${esc(r.ts)}</td><td class="mono">${esc(r.model)}</td>
+    <td class="mono muted">${esc(r.kind)}</td><td>${fmtN(r.out_tokens)}</td>
+    <td>${fmtMs(r.ms)}</td><td>${r.tok_per_s ?? '—'}</td>
+    <td>${r.ok ? fmtCost(r.cost) : '<span class="err">error</span>'}</td>
+  </tr>`).join('') || '<tr><td colspan="7" class="empty">No calls yet.</td></tr>';
+
+  $('#sub').textContent = `Every model call is logged to request_log · window: last ${d.days} day${d.days === 1 ? '' : 's'}`;
+}
+$('#days').addEventListener('change', load);
+load();
+setInterval(load, 20000);
+</script>
+</body>
+</html>

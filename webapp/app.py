@@ -33,6 +33,28 @@ def index():
     return render_template("index.html", model=am.OLLAMA_MODEL)
 
 
+@app.route("/stats")
+def stats_page():
+    return render_template("stats.html")
+
+
+@app.route("/api/stats")
+def api_stats():
+    try:
+        days = max(1, min(365, int(request.args.get("days", 30))))
+        return jsonify(am.request_stats(days))
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+
+@app.route("/api/budget")
+def api_budget():
+    try:
+        return jsonify(am.budget_status())
+    except Exception as e:
+        return jsonify({"error": str(e)}), 502
+
+
 def _image_url(image_path):
     return f"/{image_path}" if image_path else None
 

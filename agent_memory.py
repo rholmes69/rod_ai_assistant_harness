@@ -43,6 +43,16 @@ OPENROUTER_MODELS = [
         "moonshotai/kimi-k2.5,qwen/qwen3-vl-235b-a22b-instruct",
     ).split(",") if m.strip()
 ]
+# Soft monthly ceiling for OpenRouter spend (USD). 0 disables the warning.
+OPENROUTER_MONTHLY_BUDGET = float(os.getenv("OPENROUTER_MONTHLY_BUDGET", "0") or 0)
+# $ per 1M tokens (input, output) — fallback when OpenRouter doesn't report cost.
+_OPENROUTER_PRICES = {
+    "openai/gpt-oss-120b": (0.03, 0.17),
+    "z-ai/glm-5.2": (0.42, 1.32),
+    "moonshotai/kimi-k3": (2.55, 12.75),
+    "moonshotai/kimi-k2.5": (0.45, 2.25),
+    "qwen/qwen3-vl-235b-a22b-instruct": (0.20, 0.88),
+}
 OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:7b-instruct")
 OLLAMA_TIMEOUT = int(os.getenv("OLLAMA_TIMEOUT", "180"))
 
@@ -144,23 +154,74 @@ def _openrouter_messages(context, history, prompt, image_b64=None):
     return msgs
 
 
-def _openrouter_chat(messages, model, timeout, response_format=None):
-    body = {"model": _openrouter_slug(model), "messages": messages, "stream": False}
+def _estimate_cost(model, prompt_tokens, completion_tokens, reported=None):
+    """USD for one call. Prefer the provider's reported cost; else a price-table
+    estimate for OpenRouter models; local/:cloud Ollama are $0."""
+    if reported is not None:
+        try:
+            return round(float(reported), 6)
+        except (TypeError, ValueError):
+            pass
+    if not is_openrouter_model(model):
+        return 0.0
+    price = _OPENROUTER_PRICES.get(_openrouter_slug(model))
+    if not price or prompt_tokens is None:
+        return None
+    return round((prompt_tokens * price[0] + (completion_tokens or 0) * price[1]) / 1e6, 6)
+
+
+def _log_call(model, kind, ms, prompt_tokens=None, completion_tokens=None,
+              reported_cost=None, ok=True, error=None):
+    """One row in request_log. Must never raise into the caller."""
+    try:
+        model = model or OLLAMA_MODEL
+        cost = _estimate_cost(model, prompt_tokens, completion_tokens, reported_cost)
+        tps = (round(completion_tokens / (ms / 1000.0), 1)
+               if completion_tokens and ms else None)
+        with get_connection() as conn, conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO request_log (model, backend, kind, prompt_tokens, "
+                "completion_tokens, ms, tok_per_s, cost_usd, ok, error) "
+                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                (model, _backend_of(model), kind, prompt_tokens, completion_tokens,
+                 int(ms) if ms else None, tps, cost, ok, (str(error)[:500] if error else None)))
+            conn.commit()
+    except Exception:
+        pass
+
+
+def _openrouter_chat(messages, model, timeout, response_format=None, kind="chat"):
+    body = {"model": _openrouter_slug(model), "messages": messages, "stream": False,
+            "usage": {"include": True}}
     if response_format:
         body["response_format"] = response_format
-    resp = requests.post(f"{OPENROUTER_BASE}/chat/completions", json=body,
-                         headers=_openrouter_headers(), timeout=timeout)
-    resp.raise_for_status()
-    return resp.json()["choices"][0]["message"]["content"]
+    t0 = time.time()
+    try:
+        resp = requests.post(f"{OPENROUTER_BASE}/chat/completions", json=body,
+                             headers=_openrouter_headers(), timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json()
+        u = data.get("usage") or {}
+        _log_call(model, kind, (time.time() - t0) * 1000,
+                  u.get("prompt_tokens"), u.get("completion_tokens"), u.get("cost"))
+        return data["choices"][0]["message"]["content"]
+    except Exception as e:
+        _log_call(model, kind, (time.time() - t0) * 1000, ok=False, error=e)
+        raise
 
 
-def _openrouter_stream(messages, model, timeout):
+def _openrouter_stream(messages, model, timeout, kind="chat"):
     """Yields the same event dicts as ask_qwen_stream(): chunk / done."""
     body = {"model": _openrouter_slug(model), "messages": messages, "stream": True,
-            "stream_options": {"include_usage": True}}
-    resp = requests.post(f"{OPENROUTER_BASE}/chat/completions", json=body,
-                         headers=_openrouter_headers(), timeout=timeout, stream=True)
-    resp.raise_for_status()
+            "stream_options": {"include_usage": True}, "usage": {"include": True}}
+    t0 = time.time()
+    try:
+        resp = requests.post(f"{OPENROUTER_BASE}/chat/completions", json=body,
+                             headers=_openrouter_headers(), timeout=timeout, stream=True)
+        resp.raise_for_status()
+    except Exception as e:
+        _log_call(model, kind, (time.time() - t0) * 1000, ok=False, error=e)
+        raise
     parts, usage = [], {}
     try:
         for line in resp.iter_lines():
@@ -185,6 +246,8 @@ def _openrouter_stream(messages, model, timeout):
                 if text:
                     parts.append(text)
                     yield {"type": "chunk", "text": text}
+        _log_call(model, kind, (time.time() - t0) * 1000,
+                  usage.get("prompt_tokens"), usage.get("completion_tokens"), usage.get("cost"))
         yield {
             "type": "done",
             "reply": "".join(parts),
@@ -197,16 +260,16 @@ def _openrouter_stream(messages, model, timeout):
 
 
 def ask_qwen(prompt: str, context: str = "", history: list | None = None,
-             model: str | None = None, timeout: int = OLLAMA_TIMEOUT) -> str:
+             model: str | None = None, timeout: int = OLLAMA_TIMEOUT, kind: str = "chat") -> str:
     """Sends a chat request to Qwen via the Ollama /api/chat endpoint.
 
     `history` is a list of {"role": "user"|"assistant", "content": str} turns,
     inserted between the system context and the new prompt so Qwen sees prior
-    exchanges, not just the file-based memory.
+    exchanges, not just the file-based memory. `kind` tags the request_log row.
     """
     name = model or OLLAMA_MODEL
     if is_openrouter_model(name):
-        return _openrouter_chat(_openrouter_messages(context, history, prompt), name, timeout)
+        return _openrouter_chat(_openrouter_messages(context, history, prompt), name, timeout, kind=kind)
 
     messages = []
     if context:
@@ -215,17 +278,26 @@ def ask_qwen(prompt: str, context: str = "", history: list | None = None,
         messages.extend(history)
     messages.append({"role": "user", "content": prompt})
 
-    resp = requests.post(
-        f"{_host_for_model(model)}/api/chat",
-        json={"model": name, "messages": messages, "stream": False},
-        timeout=timeout,
-    )
-    resp.raise_for_status()
-    return resp.json()["message"]["content"]
+    t0 = time.time()
+    try:
+        resp = requests.post(
+            f"{_host_for_model(model)}/api/chat",
+            json={"model": name, "messages": messages, "stream": False},
+            timeout=timeout,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        _log_call(name, kind, (time.time() - t0) * 1000,
+                  data.get("prompt_eval_count"), data.get("eval_count"))
+        return data["message"]["content"]
+    except Exception as e:
+        _log_call(name, kind, (time.time() - t0) * 1000, ok=False, error=e)
+        raise
 
 
 def ask_qwen_stream(prompt: str, context: str = "", history: list | None = None,
-                     model: str | None = None, timeout: int = OLLAMA_TIMEOUT, image_b64: str | None = None):
+                     model: str | None = None, timeout: int = OLLAMA_TIMEOUT,
+                     image_b64: str | None = None, kind: str = "chat"):
     """Streaming counterpart to ask_qwen(). Yields dicts:
       {"type": "chunk", "text": str}                          -- one text delta
       {"type": "done", "eval_count", "eval_duration",
@@ -238,7 +310,7 @@ def ask_qwen_stream(prompt: str, context: str = "", history: list | None = None,
     name = model or OLLAMA_MODEL
     if is_openrouter_model(name):
         yield from _openrouter_stream(
-            _openrouter_messages(context, history, prompt, image_b64), name, timeout)
+            _openrouter_messages(context, history, prompt, image_b64), name, timeout, kind=kind)
         return
 
     messages = []
@@ -251,13 +323,18 @@ def ask_qwen_stream(prompt: str, context: str = "", history: list | None = None,
         user_msg["images"] = [image_b64]
     messages.append(user_msg)
 
-    resp = requests.post(
-        f"{_host_for_model(model, has_image=bool(image_b64))}/api/chat",
-        json={"model": name, "messages": messages, "stream": True},
-        timeout=timeout,
-        stream=True,
-    )
-    resp.raise_for_status()
+    t0 = time.time()
+    try:
+        resp = requests.post(
+            f"{_host_for_model(model, has_image=bool(image_b64))}/api/chat",
+            json={"model": name, "messages": messages, "stream": True},
+            timeout=timeout,
+            stream=True,
+        )
+        resp.raise_for_status()
+    except Exception as e:
+        _log_call(name, kind, (time.time() - t0) * 1000, ok=False, error=e)
+        raise
 
     # try/finally, not just a plain loop: if the caller stops iterating early
     # (client disconnected / user hit Stop), Python raises GeneratorExit here
@@ -272,6 +349,8 @@ def ask_qwen_stream(prompt: str, context: str = "", history: list | None = None,
                 continue
             data = json.loads(line)
             if data.get("done"):
+                _log_call(name, kind, (time.time() - t0) * 1000,
+                          data.get("prompt_eval_count"), data.get("eval_count"))
                 yield {
                     "type": "done",
                     "reply": "".join(full_text),
@@ -409,6 +488,24 @@ def ensure_schema():
         cur.execute("ALTER TABLE research_tasks ADD COLUMN IF NOT EXISTS path TEXT")
         cur.execute("ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS findings_raw INTEGER")
         cur.execute("ALTER TABLE research_runs ADD COLUMN IF NOT EXISTS findings_distinct INTEGER")
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS request_log (
+                id SERIAL PRIMARY KEY,
+                ts TIMESTAMPTZ NOT NULL DEFAULT now(),
+                model TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'chat',
+                prompt_tokens INTEGER,
+                completion_tokens INTEGER,
+                ms INTEGER,
+                tok_per_s REAL,
+                cost_usd DOUBLE PRECISION,
+                ok BOOLEAN NOT NULL DEFAULT true,
+                error TEXT
+            )
+            """
+        )
         conn.commit()
 
 
@@ -696,7 +793,8 @@ def query_memory_system_stream(user_prompt: str, history_limit: int = 10, model:
     reply_logged = False
     try:
         for event in ask_qwen_stream(user_prompt, context=context, history=history,
-                                      model=model, timeout=timeout, image_b64=image_b64):
+                                      model=model, timeout=timeout, image_b64=image_b64,
+                                      kind="vision" if image_b64 else "chat"):
             if event["type"] == "done":
                 remember("assistant", event["reply"], working_dir=working_dir, model=used_model)
                 reply_logged = True
@@ -1086,22 +1184,30 @@ def _extract_json_object(text: str) -> dict:
     raise ValueError(f"unterminated JSON in model response ({len(text)} chars) -- likely truncated")
 
 
-def _chat_json(model_name: str, system: str, user: str, timeout: int) -> dict:
+def _chat_json(model_name: str, system: str, user: str, timeout: int, kind: str = "json") -> dict:
     """One-shot chat constrained to return a JSON object. Handles both the
     Ollama (format:'json') and OpenRouter (response_format) request shapes."""
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     if is_openrouter_model(model_name):
         raw = _openrouter_chat(messages, model_name, timeout,
-                               response_format={"type": "json_object"})
+                               response_format={"type": "json_object"}, kind=kind)
     else:
-        resp = requests.post(
-            f"{_host_for_model(model_name)}/api/chat",
-            json={"model": model_name, "messages": messages, "stream": False,
-                  "format": "json", "options": {"num_ctx": 8192}},
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        raw = resp.json()["message"]["content"]
+        t0 = time.time()
+        try:
+            resp = requests.post(
+                f"{_host_for_model(model_name)}/api/chat",
+                json={"model": model_name, "messages": messages, "stream": False,
+                      "format": "json", "options": {"num_ctx": 8192}},
+                timeout=timeout,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            _log_call(model_name, kind, (time.time() - t0) * 1000,
+                      data.get("prompt_eval_count"), data.get("eval_count"))
+            raw = data["message"]["content"]
+        except Exception as e:
+            _log_call(model_name, kind, (time.time() - t0) * 1000, ok=False, error=e)
+            raise
     return _extract_json_object(raw)
 
 
@@ -1212,7 +1318,7 @@ def build_app_stream(spec: str, working_dir: str | None, model: str | None = Non
     yield {"type": "status", "text": f"Designing project with {model_name}…"}
 
     try:
-        manifest = _chat_json(model_name, BUILD_SYSTEM_PROMPT, spec, timeout)
+        manifest = _chat_json(model_name, BUILD_SYSTEM_PROMPT, spec, timeout, kind="build")
     except Exception as e:
         msg = f"Generation failed: {e}"
         remember("assistant", msg, working_dir=working_dir)
@@ -1481,10 +1587,10 @@ class _ResearchTree:
             self.count += 1
             return True
 
-    def _ask(self, model, system, user):
+    def _ask(self, model, system, user, kind="research.sub"):
         gate = self.local_lock if _backend_of(model) == "ollama_local" else self.cloud_sem
         with gate:
-            return ask_qwen(user, context=system, model=model, timeout=self.timeout)
+            return ask_qwen(user, context=system, model=model, timeout=self.timeout, kind=kind)
 
     def _scratch_context(self) -> str:
         with self.scratch_lock:
@@ -1558,7 +1664,7 @@ def _dedup_findings(model, question, scratch, timeout):
         return {"text": briefs, "raw": raw, "distinct": raw}
     try:
         text = ask_qwen(f"Question under research:\n{question}\n\nBriefs:\n{briefs}",
-                        context=DEDUP_SYSTEM, model=model, timeout=timeout)
+                        context=DEDUP_SYSTEM, model=model, timeout=timeout, kind="research.dedup")
     except Exception:
         return {"text": briefs, "raw": raw, "distinct": raw}
     distinct = len(re.findall(r"(?m)^\s*[-*]\s+\S", text)) or raw
@@ -1582,7 +1688,7 @@ def research_stream(question: str, working_dir: str | None = None,
     try:
         sys_prompt = DECOMPOSE_SYSTEM.format(max=RESEARCH_MAX_SUBTASKS,
                                              menu=_research_model_menu(available))
-        plan = _chat_json(orch, sys_prompt, question, timeout=max(timeout, 120))
+        plan = _chat_json(orch, sys_prompt, question, timeout=max(timeout, 120), kind="research.plan")
         raw = (plan.get("subtasks") or [])[:RESEARCH_MAX_SUBTASKS]
         if not raw:
             raise ValueError("planner returned no subtasks")
@@ -1638,7 +1744,7 @@ def research_stream(question: str, working_dir: str | None = None,
     yield {"type": "status", "text": f"Synthesising with {orch}…"}
     try:
         report = ask_qwen(f"User's question:\n{question}\n\nDistinct findings:\n\n{merged['text']}",
-                          context=SYNTH_SYSTEM, model=orch, timeout=max(timeout, 240))
+                          context=SYNTH_SYSTEM, model=orch, timeout=max(timeout, 240), kind="research.synth")
     except Exception as e:
         report = f"Synthesis step failed ({e}). Findings below.\n\n{merged['text']}"
 
@@ -1649,8 +1755,76 @@ def research_stream(question: str, working_dir: str | None = None,
            "seconds": round(time.time() - started, 1)}
 
 
+# --- request_log stats + spend budget -------------------------------------
+
+def _rows_to_dicts(cur):
+    cols = [c[0] for c in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def request_stats(days: int = 30) -> dict:
+    """Aggregated request_log for the stats page."""
+    ensure_schema()
+    win = f"ts > now() - interval '{int(days)} days'"
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute(f"""SELECT count(*) AS calls,
+              coalesce(sum(cost_usd), 0)::float8 AS cost,
+              coalesce(sum(prompt_tokens), 0) AS in_tokens,
+              coalesce(sum(completion_tokens), 0) AS out_tokens,
+              sum((NOT ok)::int) AS errors
+            FROM request_log WHERE {win}""")
+        totals = _rows_to_dicts(cur)[0]
+        cur.execute(f"""SELECT model, backend, count(*) AS calls,
+              round(avg(tok_per_s)::numeric, 1)::float8 AS avg_tok_s,
+              round(avg(ms)::numeric)::int AS avg_ms,
+              coalesce(sum(prompt_tokens), 0) AS in_tokens,
+              coalesce(sum(completion_tokens), 0) AS out_tokens,
+              round(coalesce(sum(cost_usd), 0)::numeric, 4)::float8 AS cost,
+              sum((NOT ok)::int) AS errors
+            FROM request_log WHERE {win}
+            GROUP BY model, backend ORDER BY calls DESC""")
+        by_model = _rows_to_dicts(cur)
+        cur.execute(f"""SELECT kind, count(*) AS calls,
+              round(coalesce(sum(cost_usd), 0)::numeric, 4)::float8 AS cost
+            FROM request_log WHERE {win} GROUP BY kind ORDER BY calls DESC""")
+        by_kind = _rows_to_dicts(cur)
+        cur.execute("""SELECT to_char(ts, 'MM-DD HH24:MI') AS ts, model, kind,
+              completion_tokens AS out_tokens, ms, tok_per_s,
+              round(cost_usd::numeric, 5)::float8 AS cost, ok
+            FROM request_log ORDER BY id DESC LIMIT 50""")
+        recent = _rows_to_dicts(cur)
+    return {"days": days, "totals": totals, "by_model": by_model,
+            "by_kind": by_kind, "recent": recent, "budget": budget_status()}
+
+
+def month_openrouter_cost() -> float:
+    """Sum of OpenRouter spend since the start of the current calendar month."""
+    ensure_schema()
+    with get_connection() as conn, conn.cursor() as cur:
+        cur.execute("SELECT coalesce(sum(cost_usd), 0)::float8 FROM request_log "
+                    "WHERE backend = 'openrouter' AND ts >= date_trunc('month', now())")
+        return float(cur.fetchone()[0] or 0.0)
+
+
+def budget_status() -> dict:
+    """For the composer warning banner. `over` is True once spend crosses the cap."""
+    spent = month_openrouter_cost()
+    budget = OPENROUTER_MONTHLY_BUDGET
+    return {
+        "budget": budget,
+        "spent": round(spent, 4),
+        "pct": round(spent / budget * 100, 1) if budget else None,
+        "over": bool(budget) and spent >= budget,
+        "near": bool(budget) and spent >= 0.8 * budget,
+    }
+
+
 if __name__ == "__main__":
     import sys
 
-    prompt = " ".join(sys.argv[1:]) or "Summarize the memory tiers configured for this workspace."
-    print(query_memory_system(prompt))
+    if sys.argv[1:2] == ["stats"]:
+        import json as _json
+        print(_json.dumps(request_stats(int(sys.argv[2]) if sys.argv[2:] else 30), indent=2))
+    else:
+        prompt = " ".join(sys.argv[1:]) or "Summarize the memory tiers configured for this workspace."
+        print(query_memory_system(prompt))

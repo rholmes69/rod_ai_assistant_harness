@@ -99,6 +99,7 @@
     color: var(--text-dim); font-size: 14px; cursor: pointer;
   }
   .nav-item:hover { background: var(--panel); color: var(--text); }
+  a.nav-item { text-decoration: none; }
   .section-label {
     color: var(--text-dim); font-size: 12px; text-transform: uppercase;
     letter-spacing: .04em; padding: 18px 12px 6px 12px;
@@ -130,6 +131,15 @@
     background: var(--panel); color: var(--text); border: 1px solid var(--border);
     border-radius: 16px; padding: 6px 14px; font-size: 13px;
   }
+
+  /* Monthly OpenRouter spend warning, above the composer */
+  .budget-banner {
+    display: block; text-decoration: none; font-size: 12.5px;
+    border-radius: 10px; padding: 8px 12px; margin-bottom: 8px;
+    border: 1px solid;
+  }
+  .budget-banner.near { color: #e6b455; border-color: rgba(230,180,85,.45); background: rgba(230,180,85,.08); }
+  .budget-banner.over { color: #ff6b6b; border-color: rgba(255,107,107,.5); background: rgba(255,107,107,.10); }
 
   /* Chip row above the composer (model backend, working folder) */
   .chip-row { display: flex; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
@@ -387,6 +397,7 @@
     </div>
     <div class="new-chat" id="newChatBtn">＋ New chat</div>
     <div class="nav-item" id="memoryFilesBtn">🗂 Memory files</div>
+    <a class="nav-item" href="/stats" target="_blank">📊 Usage &amp; cost</a>
     <div class="nav-item" id="refreshBtn">↻ Refresh recents</div>
     <div class="section-label">Recents</div>
     <input id="recentsSearch" class="recents-search" type="text" placeholder="Filter recents…">
@@ -408,6 +419,7 @@
     <div class="conversation custom-scroll" id="conversation"></div>
 
     <div class="composer-wrap">
+      <a id="budgetBanner" class="budget-banner" href="/stats" target="_blank" title="Monthly OpenRouter spend" hidden></a>
       <div class="chip-row">
         <button class="chip" id="folderChip" title="Working folder for this chat">
           📁 <span class="chip-label" id="folderChipLabel">No folder</span>
@@ -836,6 +848,7 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
     activeAbortController = null;
   }
   loadRecents();
+  checkBudget();
 }
 
 async function sendMessage() {
@@ -1284,9 +1297,24 @@ document.getElementById('fbCreate').addEventListener('click', async () => {
   }
 });
 
+// --- monthly OpenRouter spend banner ---
+async function checkBudget() {
+  try {
+    const b = await (await fetch('/api/budget', { cache: 'no-store' })).json();
+    const el = document.getElementById('budgetBanner');
+    if (!b || !b.budget || (!b.near && !b.over)) { el.hidden = true; return; }
+    el.className = 'budget-banner ' + (b.over ? 'over' : 'near');
+    el.textContent = b.over
+      ? `Over your monthly OpenRouter budget — $${b.spent.toFixed(2)} of $${b.budget.toFixed(2)} (${b.pct}%). Switch to a local model.`
+      : `OpenRouter spend this month: $${b.spent.toFixed(2)} of $${b.budget.toFixed(2)} (${b.pct}%).`;
+    el.hidden = false;
+  } catch (e) { /* non-fatal */ }
+}
+
 updateFolderChip();
 loadRecents();
 loadModels();
+checkBudget();
 </script>
 </body>
 </html>
