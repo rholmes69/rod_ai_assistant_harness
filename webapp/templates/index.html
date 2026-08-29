@@ -852,6 +852,7 @@ async function streamReply(promptText, bubble, attachment, buildSpec, setupSteps
             stats.innerHTML = `<span>${evt.nodes} agent${evt.nodes === 1 ? '' : 's'}${dd} · ${evt.seconds}s</span>`;
           } else if (pluginCmd != null) {
             stats.innerHTML = `<span>${escapeHtml(pluginCmd.command)}</span>`;
+            if (pluginCmd.command === '/plugin') loadPlugins();
           } else {
             const n = (evt.created || []).length;
             stats.innerHTML = `<span>${n} file${n === 1 ? '' : 's'} written</span>`;
